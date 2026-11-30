@@ -119,23 +119,34 @@ async function onFileSelected(event: Event) {
   await doUpload(file);
 }
 
+const cropping = ref(false);
+
 function confirmCrop() {
-  if (!cropperInstance) return;
+  if (!cropperInstance || cropping.value || uploading.value) return;
   const canvas = cropperInstance.getCroppedCanvas({
     width: 400,
     height: Math.round(400 / (props.aspectRatio || 1)),
   });
+  if (!canvas) {
+    ElMessage.error('图片尚未加载完成，请稍后重试');
+    return;
+  }
+  cropping.value = true;
   canvas.toBlob(async (blob) => {
-    if (!blob) {
-      ElMessage.error('图片裁剪失败');
-      return;
+    try {
+      if (!blob) {
+        ElMessage.error('图片裁剪失败');
+        return;
+      }
+      const croppedFile = new File([blob], pendingFileName.value, {
+        type: 'image/png',
+      });
+      cropVisible.value = false;
+      destroyCropper();
+      await doUpload(croppedFile);
+    } finally {
+      cropping.value = false;
     }
-    const croppedFile = new File([blob], pendingFileName.value, {
-      type: 'image/png',
-    });
-    cropVisible.value = false;
-    destroyCropper();
-    await doUpload(croppedFile);
   }, 'image/png');
 }
 
@@ -253,7 +264,7 @@ onBeforeUnmount(() => {
       </div>
       <template #footer>
         <el-button @click="cropVisible = false">取消</el-button>
-        <el-button type="primary" :loading="uploading" @click="confirmCrop">
+        <el-button type="primary" :loading="uploading || cropping" @click="confirmCrop">
           确认裁剪并上传
         </el-button>
       </template>

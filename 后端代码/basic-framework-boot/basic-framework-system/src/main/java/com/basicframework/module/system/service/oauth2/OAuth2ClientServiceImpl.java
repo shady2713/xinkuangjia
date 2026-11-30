@@ -6,23 +6,29 @@ import cn.hutool.extra.spring.SpringUtil;
 import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.config.SecurityProperties;
+import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.controller.admin.oauth2.vo.client.OAuth2ClientPageReqVO;
 import com.basicframework.module.system.controller.admin.oauth2.vo.client.OAuth2ClientSaveReqVO;
 import com.basicframework.module.system.dal.dataobject.oauth2.OAuth2ClientDO;
 import com.basicframework.module.system.dal.mysql.oauth2.OAuth2ClientMapper;
 import com.basicframework.module.system.dal.redis.RedisKeyConstants;
+import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import com.basicframework.module.system.enums.oauth2.OAuth2ClientConstants;
 import com.basicframework.module.system.enums.oauth2.OAuth2GrantTypeEnum;
+import com.basicframework.module.system.service.user.AdminUserService;
 import com.google.common.annotations.VisibleForTesting;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
 
 import java.nio.charset.StandardCharsets;
@@ -30,6 +36,7 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -46,6 +53,11 @@ import static com.basicframework.module.system.enums.ErrorCodeConstants.*;
 @Slf4j
 public class OAuth2ClientServiceImpl implements OAuth2ClientService {
 
+    private static final String OPERATE_LOG_TYPE = "OAuth2 客户端";
+    private static final Set<String> RESERVED_CLIENT_IDS = Set.of(
+            OAuth2ClientConstants.CLIENT_ID_SYSTEM,
+            OAuth2ClientConstants.CLIENT_ID_LEGACY_DEFAULT);
+
     @Resource
     private OAuth2ClientMapper oauth2ClientMapper;
     @Resource
@@ -54,6 +66,8 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
     private CacheManager cacheManager;
     @Resource
     private SecurityProperties securityProperties;
+    @Resource
+    private ObjectProvider<AdminUserService> adminUserServiceProvider;
 
     /**
      * 创建 OAuth2 客户端，并以 BCrypt 保存客户端密钥。
@@ -62,9 +76,14 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      * @return 新客户端主键
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = OPERATE_LOG_TYPE, subType = "创建 OAuth2 客户端", bizId = "#result",
+            action = "创建 OAuth2 客户端")
     public Long createOAuth2Client(OAuth2ClientSaveReqVO createReqVO) {
+        validateSuperAdminPlatformOperator();
         String normalizedClientId = StrUtil.trim(createReqVO.getClientId());
         String normalizedName = StrUtil.trim(createReqVO.getName());
+        validateReservedClientId(normalizedClientId);
         validateClientIdExists(null, normalizedClientId);
         validateAuthorizedGrantTypes(null, createReqVO.getAuthorizedGrantTypes());
         OAuth2ClientDO client = BeanUtils.toBean(createReqVO, OAuth2ClientDO.class);
@@ -82,12 +101,17 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      * @param updateReqVO 客户端更新参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.OAUTH_CLIENT,
             allEntries = true) // allEntries 清空所有缓存，因为可能修改到 clientId 字段，不好清理
+    @OperateLog(type = OPERATE_LOG_TYPE, subType = "更新 OAuth2 客户端", bizId = "#updateReqVO.id",
+            action = "更新 OAuth2 客户端")
     public void updateOAuth2Client(OAuth2ClientSaveReqVO updateReqVO) {
+        validateSuperAdminPlatformOperator();
         OAuth2ClientDO existing = validateOAuth2ClientExists(updateReqVO.getId());
         String normalizedClientId = StrUtil.trim(updateReqVO.getClientId());
         String normalizedName = StrUtil.trim(updateReqVO.getName());
+        validateReservedClientId(normalizedClientId);
         validateClientIdExists(updateReqVO.getId(), normalizedClientId);
         validateAuthorizedGrantTypes(existing.getAuthorizedGrantTypes(), updateReqVO.getAuthorizedGrantTypes());
 
@@ -105,9 +129,13 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      * @param id 客户端主键
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.OAUTH_CLIENT,
             allEntries = true) // allEntries 清空所有缓存，因为 id 不是直接的缓存 key，不好清理
+    @OperateLog(type = OPERATE_LOG_TYPE, subType = "删除 OAuth2 客户端", bizId = "#id",
+            action = "删除 OAuth2 客户端")
     public void deleteOAuth2Client(Long id) {
+        validateSuperAdminPlatformOperator();
         validateOAuth2ClientExists(id);
         oauth2ClientMapper.deleteById(id);
     }
@@ -118,10 +146,54 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      * @param ids 客户端主键集合
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.OAUTH_CLIENT,
             allEntries = true) // allEntries 清空所有缓存，因为 id 不是直接的缓存 key，不好清理
+    @OperateLog(type = OPERATE_LOG_TYPE, subType = "批量删除 OAuth2 客户端",
+            action = "批量删除 OAuth2 客户端")
     public void deleteOAuth2ClientList(List<Long> ids) {
-        oauth2ClientMapper.deleteByIds(ids);
+        validateSuperAdminPlatformOperator();
+        if (CollUtil.isEmpty(ids)) {
+            return;
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id == null) {
+                throw exception(OAUTH2_CLIENT_NOT_EXISTS);
+            }
+            uniqueIds.add(id);
+        }
+        List<OAuth2ClientDO> existing = oauth2ClientMapper.selectByIds(uniqueIds);
+        if (existing.size() != uniqueIds.size()) {
+            throw exception(OAUTH2_CLIENT_NOT_EXISTS);
+        }
+        oauth2ClientMapper.deleteByIds(uniqueIds);
+    }
+
+    /**
+     * OAuth2 开放客户端属于超级管理平台系统级能力，仅允许 {@code super_admin} 平台管理员维护（无上下文 fail-closed）。
+     */
+    private void validateSuperAdminPlatformOperator() {
+        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
+        if (operatorId == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        AdminUserService userService = adminUserServiceProvider != null ? adminUserServiceProvider.getIfAvailable() : null;
+        if (userService == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        if (!AdminPlatformTypeEnum.isSame(userService.getLoginUserTypeOrDefault(), AdminPlatformTypeEnum.SUPER_ADMIN.getType())) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+    }
+
+    /**
+     * 禁止注册或改名为系统保留的内部/历史客户端编号。
+     */
+    private void validateReservedClientId(String clientId) {
+        if (StrUtil.isBlank(clientId) || RESERVED_CLIENT_IDS.contains(clientId)) {
+            throw exception(OAUTH2_CLIENT_EXISTS);
+        }
     }
 
     /**
@@ -275,7 +347,8 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      * @return 未修改的原始密钥
      */
     private String requireClientSecret(String clientSecret) {
-        if (StrUtil.isBlank(clientSecret)) {
+        if (StrUtil.isBlank(clientSecret)
+                || clientSecret.getBytes(StandardCharsets.UTF_8).length > 72) {
             throw exception(OAUTH2_CLIENT_CLIENT_SECRET_ERROR);
         }
         return clientSecret;

@@ -16,11 +16,19 @@ import jakarta.validation.Valid;
 public interface AdminAuthService {
 
     /**
-     * 在执行国密解密前完成验证码与账号锁定前置检查，防止未锁定检查前消耗密码学算力与防重放存储。
+     * 在执行国密解密前完成业务平台验证码与账号锁定前置检查，防止未锁定检查前消耗密码学算力与防重放存储。
      *
      * @param reqVO 登录请求
      */
     void precheckLogin(@Valid AuthLoginReqVO reqVO);
+
+    /**
+     * 在执行国密解密前按指定管理平台完成验证码与账号锁定前置检查。
+     *
+     * @param reqVO 登录请求
+     * @param userType 后台平台类型
+     */
+    void precheckLogin(@Valid AuthLoginReqVO reqVO, String userType);
 
     /**
      * 在执行密码重置密文解密前校验手机号与客户端 IP 是否处于锁定期。
@@ -28,6 +36,13 @@ public interface AdminAuthService {
      * @param mobile 目标手机号
      */
     void precheckSmsAttempt(String mobile);
+
+    /**
+     * 记录匿名密码重置入口密文解密失败次数，防止绕过短信尝试锁定持续消耗私钥算力。
+     *
+     * @param mobile 目标手机号
+     */
+    void recordSmsAttemptFailure(String mobile);
 
     /**
      * 验证业务平台账号与密码，通过时返回用户实体。

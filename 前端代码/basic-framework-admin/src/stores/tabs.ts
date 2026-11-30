@@ -3,7 +3,7 @@
  * 图标、固定/取消固定、拖拽排序、左右/其他/全部关闭与局部刷新动效）。
  */
 import { defineStore } from 'pinia';
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import type { RouteLocationNormalizedLoaded } from 'vue-router';
 
 export interface TabItem {
@@ -27,11 +27,15 @@ export const useTabsStore = defineStore('tabs', () => {
     permanentAffix: true,
   };
   const tabs = ref<TabItem[]>([{ ...dashboardTab }]);
+  const refreshExcludedName = ref<string | null>(null);
   const cachedNames = computed(() => [...new Set(tabs.value.flatMap((tab) =>
-    tab.keepAlive !== false && tab.name ? [tab.name] : [],
+    tab.keepAlive !== false && tab.name && tab.name !== refreshExcludedName.value
+      ? [tab.name]
+      : [],
   ))]);
   const refreshKey = ref(0);
   const refreshing = ref(false);
+  const viewVisible = ref(true);
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   function addTab(route: RouteLocationNormalizedLoaded) {
@@ -116,13 +120,19 @@ export const useTabsStore = defineStore('tabs', () => {
     tabs.value = tabs.value.filter((t) => t.affix);
   }
 
-  function triggerRefresh() {
+  async function triggerRefresh(activeComponentName?: string) {
     if (refreshTimer) {
       clearTimeout(refreshTimer);
       refreshTimer = null;
     }
     refreshing.value = true;
+    refreshExcludedName.value = activeComponentName || null;
+    viewVisible.value = false;
+    await nextTick();
     refreshKey.value += 1;
+    viewVisible.value = true;
+    await nextTick();
+    refreshExcludedName.value = null;
     refreshTimer = setTimeout(() => {
       refreshing.value = false;
       refreshTimer = null;
@@ -134,6 +144,8 @@ export const useTabsStore = defineStore('tabs', () => {
       clearTimeout(refreshTimer);
       refreshTimer = null;
     }
+    refreshExcludedName.value = null;
+    viewVisible.value = true;
     refreshing.value = false;
     tabs.value = [{ ...dashboardTab }];
   }
@@ -143,6 +155,7 @@ export const useTabsStore = defineStore('tabs', () => {
     cachedNames,
     refreshKey,
     refreshing,
+    viewVisible,
     addTab,
     removeTab,
     togglePinTab,

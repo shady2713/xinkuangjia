@@ -28,6 +28,24 @@ public interface MenuMapper extends BaseMapperX<MenuDO> {
     }
 
     /**
+     * 按父级编号、名称与所属平台类型查询菜单（业务平台兼容历史空 menu_type 记录）。
+     */
+    default MenuDO selectByParentIdAndNameAndMenuType(Long parentId, String name, String menuType) {
+        String normalizedType = com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.defaultType(menuType);
+        LambdaQueryWrapperX<MenuDO> query = new LambdaQueryWrapperX<MenuDO>()
+                .eq(MenuDO::getParentId, parentId)
+                .eq(MenuDO::getName, name);
+        if (com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedType)) {
+            query.and(w -> w.eq(MenuDO::getMenuType, normalizedType)
+                    .or().isNull(MenuDO::getMenuType)
+                    .or().eq(MenuDO::getMenuType, ""));
+        } else {
+            query.eq(MenuDO::getMenuType, normalizedType);
+        }
+        return selectOne(query);
+    }
+
+    /**
      * 查询数量By父级编号。
      *
      * @param parentId 父级编号
@@ -78,6 +96,23 @@ public interface MenuMapper extends BaseMapperX<MenuDO> {
      */
     default MenuDO selectByComponentName(String componentName) {
         return selectOne(MenuDO::getComponentName, componentName);
+    }
+
+    /**
+     * 按组件名与所属平台类型查询菜单。
+     */
+    default MenuDO selectByComponentNameAndMenuType(String componentName, String menuType) {
+        String normalizedType = com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.defaultType(menuType);
+        LambdaQueryWrapperX<MenuDO> query = new LambdaQueryWrapperX<MenuDO>()
+                .eq(MenuDO::getComponentName, componentName);
+        if (com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedType)) {
+            query.and(w -> w.eq(MenuDO::getMenuType, normalizedType)
+                    .or().isNull(MenuDO::getMenuType)
+                    .or().eq(MenuDO::getMenuType, ""));
+        } else {
+            query.eq(MenuDO::getMenuType, normalizedType);
+        }
+        return selectOne(query);
     }
 
 }

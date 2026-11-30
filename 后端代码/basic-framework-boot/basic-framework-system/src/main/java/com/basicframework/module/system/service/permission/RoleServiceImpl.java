@@ -102,6 +102,7 @@ public class RoleServiceImpl implements RoleService {
      * @param updateReqVO updateReqVO 参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(value = RedisKeyConstants.ROLE, key = "#updateReqVO.id")
     @OperateLog(type = SYSTEM_ROLE_TYPE, subType = SYSTEM_ROLE_UPDATE_SUB_TYPE, bizId = "#updateReqVO.id",
             action = SYSTEM_ROLE_UPDATE_SUCCESS)
@@ -135,16 +136,18 @@ public class RoleServiceImpl implements RoleService {
      * @param dataScopeDeptIds dataScopeDeptIds 编号集合
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(value = RedisKeyConstants.ROLE, key = "#id")
     public void updateRoleDataScope(Long id, Integer dataScope, Set<Long> dataScopeDeptIds) {
         // 校验是否可以更新
         validateRoleForUpdate(id);
 
-        // 更新数据范围
+        // 更新数据范围；非自定义部门范围时强制清空旧部门集合，防止残留失效部门编号。
         RoleDO updateObject = new RoleDO();
         updateObject.setId(id);
         updateObject.setDataScope(dataScope);
-        updateObject.setDataScopeDeptIds(dataScopeDeptIds);
+        updateObject.setDataScopeDeptIds(DataScopeEnum.DEPT_CUSTOM.getScope().equals(dataScope)
+                ? dataScopeDeptIds : Collections.emptySet());
         roleMapper.updateById(updateObject);
     }
 

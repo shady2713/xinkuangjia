@@ -65,6 +65,10 @@ public class PictureWordCaptchaServiceImpl extends AbstractCaptchaService {
      */
     @Override
     public ResponseModel get(CaptchaVO captchaVO) {
+        ResponseModel r = super.get(captchaVO);
+        if (!validatedReq(r)) {
+            return r;
+        }
         String text = generateRandomText(LENGTH);
         CaptchaVO imageData = getImageData(text);
         return ResponseModel.successData(imageData);
@@ -83,17 +87,14 @@ public class PictureWordCaptchaServiceImpl extends AbstractCaptchaService {
             return r;
         }
 
-        // 取出验证码
+        // 原子读取并删除验证码，杜绝并发重放同一题目。
         String codeKey = String.format(REDIS_CAPTCHA_KEY, captchaVO.getToken());
-        if (!CaptchaServiceFactory.getCache(cacheType).exists(codeKey)) {
+        String codeValue = consumeCacheValue(codeKey);
+        if (codeValue == null) {
             return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
         }
-        // 正确的验证码
-        String codeValue = CaptchaServiceFactory.getCache(cacheType).get(codeKey);
         String code = getCodeByCodeValue(codeValue);
         String secretKey = getSecretKeyByCodeValue(codeValue);
-        // 验证码只用一次，即刻失效
-        CaptchaServiceFactory.getCache(cacheType).delete(codeKey);
 
         // 用户输入的验证码(CaptchaVO 中 没有预留字段，暂时用 pointJson 无需加解密)
         String userCode = captchaVO.getPointJson();
@@ -102,14 +103,17 @@ public class PictureWordCaptchaServiceImpl extends AbstractCaptchaService {
             return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_COORDINATE_ERROR);
         }
 
-        // 校验成功，将信息存入缓存
+        // 校验成功，将二次校验凭据存入缓存
+        String rawTicket = captchaVO.getToken().concat("---").concat(userCode);
         String value;
         try {
-            value = AESUtil.aesEncrypt(captchaVO.getToken().concat("---").concat(userCode), secretKey);
+            value = (secretKey != null && !secretKey.isEmpty())
+                    ? AESUtil.aesEncrypt(rawTicket, secretKey)
+                    : rawTicket;
         } catch (Exception e) {
             logger.error("AES 加密失败", e);
             afterValidateFail(captchaVO);
-            return ResponseModel.errorMsg(e.getMessage());
+            return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_ERROR);
         }
         String secondKey = String.format(REDIS_SECOND_CAPTCHA_KEY, value);
         CaptchaServiceFactory.getCache(cacheType).set(secondKey, captchaVO.getToken(), EXPIRESIN_THREE);
@@ -132,16 +136,29 @@ public class PictureWordCaptchaServiceImpl extends AbstractCaptchaService {
         }
         try {
             String codeKey = String.format(REDIS_SECOND_CAPTCHA_KEY, captchaVO.getCaptchaVerification());
-            if (!CaptchaServiceFactory.getCache(cacheType).exists(codeKey)) {
+            if (consumeCacheValue(codeKey) == null) {
                 return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
             }
-            // 二次校验取值后，即刻失效
-            CaptchaServiceFactory.getCache(cacheType).delete(codeKey);
         } catch (Exception e) {
             logger.error("验证码解析失败", e);
-            return ResponseModel.errorMsg(e.getMessage());
+            return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
         }
         return ResponseModel.success();
+    }
+
+    private String consumeCacheValue(String key) {
+        var cache = CaptchaServiceFactory.getCache(cacheType);
+        if (cache instanceof RedisCaptchaServiceImpl redisCache) {
+            return redisCache.getAndDelete(key);
+        }
+        synchronized (this) {
+            if (!cache.exists(key)) {
+                return null;
+            }
+            String value = cache.get(key);
+            cache.delete(key);
+            return value;
+        }
     }
 
 
@@ -205,21 +222,22 @@ public class PictureWordCaptchaServiceImpl extends AbstractCaptchaService {
      * 获取验证码Value。
      */
     private String getCodeValue(String text, String secretKey) {
-        return text + "," + secretKey;
+        return text + "," + (secretKey != null ? secretKey : "");
     }
 
     /**
      * 获取验证码By验证码Value。
      */
     private String getCodeByCodeValue(String codeValue) {
-        return codeValue.split(",")[0];
+        return codeValue.split(",", -1)[0];
     }
 
     /**
      * 获取SecretKeyBy验证码Value。
      */
     private String getSecretKeyByCodeValue(String codeValue) {
-        return codeValue.split(",")[1];
+        String[] parts = codeValue.split(",", -1);
+        return parts.length > 1 && !parts[1].isEmpty() ? parts[1] : null;
     }
 
     /**

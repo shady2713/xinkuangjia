@@ -145,6 +145,7 @@ async function doPasswordLogin(captchaVerification?: string) {
 }
 
 async function handlePasswordSubmit() {
+  if (loading.value) return;
   const valid = await pwdFormRef.value?.validate().catch(() => false);
   if (!valid) return;
   if (captchaEnabled) {
@@ -188,6 +189,7 @@ async function handleSendSms() {
 }
 
 async function handleSmsSubmit() {
+  if (loading.value) return;
   const valid = await smsFormRef.value?.validate().catch(() => false);
   if (!valid) return;
   loading.value = true;

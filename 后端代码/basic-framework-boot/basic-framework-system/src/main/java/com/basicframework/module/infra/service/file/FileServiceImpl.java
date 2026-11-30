@@ -1,11 +1,13 @@
 package com.basicframework.module.infra.service.file;
 
+import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.date.LocalDateTimeUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.crypto.digest.DigestUtil;
 import com.basicframework.framework.common.biz.system.permission.PermissionCommonApi;
+import com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.object.BeanUtils;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
@@ -22,19 +24,25 @@ import com.basicframework.module.infra.framework.file.core.utils.FileTypeUtils;
 import com.google.common.annotations.VisibleForTesting;
 import jakarta.annotation.Resource;
 import lombok.SneakyThrows;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static cn.hutool.core.date.DatePattern.PURE_DATE_PATTERN;
@@ -48,6 +56,7 @@ import static com.basicframework.framework.common.exception.util.ServiceExceptio
  * @author shady
  */
 @Service
+@Slf4j
 public class FileServiceImpl implements FileService {
 
     /** 本地文件系统常见的单个文件名 UTF-8 字节上限。 */
@@ -71,7 +80,7 @@ public class FileServiceImpl implements FileService {
     @Autowired(required = false)
     private StringRedisTemplate stringRedisTemplate;
 
-    /** 权限校验公共 API，用于私有附件统一对象级授权（上传人本人或具备 {@code infra:file:query} 权限）。 */
+    /** 权限校验公共 API，用于私有附件与文件管理的双平台及数据权限隔离。 */
     @Autowired(required = false)
     private PermissionCommonApi permissionCommonApi;
 
@@ -99,14 +108,25 @@ public class FileServiceImpl implements FileService {
     }
 
     /**
-     * 分页查询文件元数据。
+     * 分页查询文件元数据（按操作者所属平台及部门数据权限过滤）。
      *
      * @param pageReqVO 分页查询条件
      * @return 文件分页结果
      */
     @Override
     public PageResult<FileDO> getFilePage(FilePageReqVO pageReqVO) {
-        return fileMapper.selectPage(pageReqVO);
+        Long loginUserId = SecurityFrameworkUtils.getLoginUserId();
+        if (loginUserId == null || permissionCommonApi == null) {
+            throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);
+        }
+        String platformType = permissionCommonApi.getAdminPlatformType(loginUserId);
+        if (StrUtil.isBlank(platformType)) {
+            throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);
+        }
+        DeptDataPermissionRespDTO deptPermission = permissionCommonApi.getDeptDataPermission(loginUserId);
+        boolean includeUnattributed = "super_admin".equals(platformType)
+                && deptPermission != null && Boolean.TRUE.equals(deptPermission.getAll());
+        return fileMapper.selectPageByPlatform(pageReqVO, platformType, includeUnattributed);
     }
 
     /**
@@ -329,13 +349,18 @@ public class FileServiceImpl implements FileService {
         } else {
             file.setUrl(fileStorageService.presignGetUrl(file.getPath(), null));
             if (!FilePathUtils.isFileUrlValid(file.getUrl())) {
-                throw exception(ErrorCodeConstants.FILE_METADATA_INVALID);
+                var metadataException = exception(ErrorCodeConstants.FILE_METADATA_INVALID);
+                deleteUnregisteredObject(file.getPath(), metadataException);
+                throw metadataException;
             }
         }
         try {
             fileMapper.insert(file);
         } catch (DuplicateKeyException ex) {
             throw exception(ErrorCodeConstants.FILE_PATH_EXISTS);
+        } catch (RuntimeException ex) {
+            deleteUnregisteredObject(file.getPath(), ex);
+            throw ex;
         }
         return file.getId();
     }
@@ -471,49 +496,89 @@ public class FileServiceImpl implements FileService {
     }
 
     /**
-     * 查询并校验文件存在。
+     * 查询并校验文件存在且处于当前操作者可管理范围内。
      *
      * @param id 文件记录编号
      * @return 文件元数据
      */
     @Override
     public FileDO getFile(Long id) {
-        return validateFileExists(id);
+        FileDO file = validateFileExists(id);
+        assertCanManageFile(file);
+        return file;
     }
 
     /**
-     * 先删除对象存储内容，再删除文件元数据。
+     * 校验文件存在与权限边界后在事务内删除元数据，并在事务提交后清理物理对象存储内容。
      *
      * @param id 文件记录编号
-     * @throws Exception 对象存储删除失败时抛出，数据库记录会保留以便重试
+     * @throws Exception 无活动事务时同步删除对象存储失败抛出
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void deleteFile(Long id) throws Exception {
-        // 先校验记录存在，避免存储删除和数据库删除状态不一致。
         FileDO file = validateFileExists(id);
-
-        // 先删存储中的文件，再删数据库记录，避免外部资源残留。
-        fileStorageService.delete(file.getPath());
-
+        assertCanManageFile(file);
         fileMapper.deleteById(id);
+        deleteStorageObjectsAfterCommit(List.of(file.getPath()));
     }
 
     /**
-     * 批量删除对象存储内容和文件元数据。
+     * 全量前置校验所有待删记录的存在性与管理边界，事务内统一删库并在提交后清理物理对象。
      *
      * @param ids 文件记录编号列表
-     * @throws Exception 任一对象删除失败时抛出，数据库批量删除不会执行
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @SneakyThrows
     public void deleteFileList(List<Long> ids) {
-        // 批量删除时先遍历存储，再统一删除数据库记录，保持数据一致性。
-        List<FileDO> files = fileMapper.selectByIds(ids);
-        for (FileDO file : files) {
-            fileStorageService.delete(file.getPath());
+        if (CollUtil.isEmpty(ids)) {
+            return;
         }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id != null) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return;
+        }
+        List<FileDO> files = fileMapper.selectByIds(uniqueIds);
+        if (files.size() != uniqueIds.size()) {
+            throw exception(ErrorCodeConstants.FILE_NOT_EXISTS);
+        }
+        for (FileDO file : files) {
+            assertCanManageFile(file);
+        }
+        fileMapper.deleteByIds(uniqueIds);
+        List<String> paths = files.stream().map(FileDO::getPath).filter(StrUtil::isNotBlank).toList();
+        deleteStorageObjectsAfterCommit(paths);
+    }
 
-        fileMapper.deleteByIds(ids);
+    private void deleteStorageObjectsAfterCommit(List<String> paths) throws Exception {
+        if (CollUtil.isEmpty(paths)) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    for (String path : paths) {
+                        try {
+                            fileStorageService.delete(path);
+                        } catch (Exception ex) {
+                            log.warn("[deleteStorageObjectsAfterCommit][事务提交后清理存储对象({})失败: {}]",
+                                    path, ex.getClass().getSimpleName());
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        for (String path : paths) {
+            fileStorageService.delete(path);
+        }
     }
 
     /**
@@ -528,6 +593,24 @@ public class FileServiceImpl implements FileService {
             throw exception(ErrorCodeConstants.FILE_NOT_EXISTS);
         }
         return fileDO;
+    }
+
+    /**
+     * 校验当前操作者是否有权管理指定文件（上传人本人或同平台数据权限范围内且不越过超管边界）。
+     */
+    private void assertCanManageFile(FileDO file) {
+        Long loginUserId = SecurityFrameworkUtils.getLoginUserId();
+        if (loginUserId == null) {
+            throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);
+        }
+        if (StrUtil.isNotBlank(file.getCreator())
+                && Objects.equals(String.valueOf(loginUserId), file.getCreator().trim())) {
+            return;
+        }
+        if (permissionCommonApi == null
+                || !permissionCommonApi.canManageCreatorResource(loginUserId, file.getCreator())) {
+            throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);
+        }
     }
 
     /**
@@ -616,16 +699,19 @@ public class FileServiceImpl implements FileService {
         return openContentWithAuthoritativeSize(file);
     }
 
-    /** 按统一对象级授权规则校验当前登录用户是否有权读取私有附件（仅允许上传人本人或具备 infra:file:query 权限）。 */
+    /** 按统一对象级授权规则校验当前登录用户是否有权读取私有附件（上传人本人，或具备 infra:file:query 且满足同平台与数据权限边界）。 */
     private void assertCanAccessPrivateFile(FileDO file) {
         Long loginUserId = SecurityFrameworkUtils.getLoginUserId();
         if (loginUserId == null) {
             throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);
         }
-        if (StrUtil.isNotBlank(file.getCreator()) && Objects.equals(String.valueOf(loginUserId), file.getCreator())) {
+        if (StrUtil.isNotBlank(file.getCreator())
+                && Objects.equals(String.valueOf(loginUserId), file.getCreator().trim())) {
             return;
         }
-        if (permissionCommonApi != null && permissionCommonApi.hasAnyPermissions(loginUserId, "infra:file:query")) {
+        if (permissionCommonApi != null
+                && permissionCommonApi.hasAnyPermissions(loginUserId, "infra:file:query")
+                && permissionCommonApi.canManageCreatorResource(loginUserId, file.getCreator())) {
             return;
         }
         throw exception(ErrorCodeConstants.FILE_ACCESS_DENIED);

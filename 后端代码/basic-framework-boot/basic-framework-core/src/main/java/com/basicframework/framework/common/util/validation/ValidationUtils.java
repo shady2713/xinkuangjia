@@ -208,6 +208,11 @@ public class ValidationUtils {
         return value.compareTo(BigDecimal.ZERO) >= 0 && value.stripTrailingZeros().scale() <= 0;
     }
 
+    /** 延迟初始化并复用默认 Bean Validation 校验器，避免批量导入逐行重建未关闭的 ValidatorFactory。 */
+    private static final class DefaultValidatorHolder {
+        private static final Validator INSTANCE = Validation.buildDefaultValidatorFactory().getValidator();
+    }
+
     /**
      * 使用默认 Bean Validation 校验器校验对象。
      *
@@ -216,7 +221,7 @@ public class ValidationUtils {
      * @throws ConstraintViolationException 校验不通过时抛出
      */
     public static void validate(Object object, Class<?>... groups) {
-        Validator validator = Validation.buildDefaultValidatorFactory().getValidator();
+        Validator validator = DefaultValidatorHolder.INSTANCE;
         Assert.notNull(validator);
         validate(validator, object, groups);
     }

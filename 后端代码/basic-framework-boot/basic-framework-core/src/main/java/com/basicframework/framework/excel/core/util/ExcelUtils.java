@@ -1,12 +1,17 @@
 package com.basicframework.framework.excel.core.util;
 
 import cn.idev.excel.FastExcelFactory;
+import cn.idev.excel.context.AnalysisContext;
 import cn.idev.excel.converters.Converter;
 import cn.idev.excel.converters.longconverter.LongStringConverter;
 import cn.idev.excel.enums.CellDataTypeEnum;
+import cn.idev.excel.exception.ExcelAnalysisException;
 import cn.idev.excel.metadata.GlobalConfiguration;
 import cn.idev.excel.metadata.data.WriteCellData;
 import cn.idev.excel.metadata.property.ExcelContentProperty;
+import cn.idev.excel.read.listener.ReadListener;
+import com.basicframework.framework.common.exception.ServiceException;
+import com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants;
 import com.basicframework.framework.excel.core.handler.ColumnWidthMatchStyleStrategy;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.multipart.MultipartFile;
@@ -15,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -23,6 +29,12 @@ import java.util.List;
  * @author shady
  */
 public class ExcelUtils {
+
+    /** 默认单次导入最大数据行数，防止超大工作簿耗尽堆内存或数据库连接。 */
+    public static final int DEFAULT_MAX_IMPORT_ROWS = 10_000;
+
+    /** 默认单次导入文件大小上限（10MB）。 */
+    public static final long DEFAULT_MAX_IMPORT_BYTES = 10L * 1024 * 1024;
 
     /**
      * 将列表以 Excel 响应给前端
@@ -50,7 +62,7 @@ public class ExcelUtils {
     }
 
     /**
-     * 对以 {@code =}、{@code +}、{@code -}、{@code @}、制表符或回车符开头的字符串前置单引号，
+     * 对以 {@code =}、{@code +}、{@code -}、{@code @}、制表符、回车符或换行符开头（含前导空白后的公式符号）的字符串前置单引号，
      * 防止导出的电子表格在客户端打开时被当作公式执行。
      *
      * @param value 待写出的单元格文本
@@ -61,14 +73,26 @@ public class ExcelUtils {
             return value;
         }
         char first = value.charAt(0);
-        if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+        if (isFormulaTrigger(first) || first == '\t' || first == '\r' || first == '\n') {
             return "'" + value;
+        }
+        if (Character.isWhitespace(first)) {
+            for (int i = 1; i < value.length(); i++) {
+                char ch = value.charAt(i);
+                if (!Character.isWhitespace(ch)) {
+                    return isFormulaTrigger(ch) ? "'" + value : value;
+                }
+            }
         }
         return value;
     }
 
+    private static boolean isFormulaTrigger(char ch) {
+        return ch == '=' || ch == '+' || ch == '-' || ch == '@';
+    }
+
     /**
-     * 从上传文件中读取 Excel 数据。
+     * 从上传文件中按默认上限（10MB / 10,000 行，仅读取首个工作表）流式读取 Excel 数据。
      *
      * @param file 上传的 Excel 文件
      * @param head Excel 表头类型
@@ -77,12 +101,56 @@ public class ExcelUtils {
      * @throws IOException 读取上传文件流失败的情况
      */
     public static <T> List<T> read(MultipartFile file, Class<T> head) throws IOException {
-        // 增加 try-with-resources 处理，兼容 Windows 场景
-        try (InputStream inputStream = file.getInputStream()) {
-            return FastExcelFactory.read(inputStream, head, null)
-                    .autoCloseStream(false) // 不要自动关闭，交给 Servlet 自己处理
-                    .doReadAllSync();
+        return read(file, head, DEFAULT_MAX_IMPORT_ROWS);
+    }
+
+    /**
+     * 从上传文件中按指定最大行数流式读取首个工作表的 Excel 数据，超限时立即中止解析。
+     *
+     * @param file    上传的 Excel 文件
+     * @param head    Excel 表头类型
+     * @param maxRows 允许读取的最大数据行数
+     * @param <T>     泛型，保证 head 和返回数据类型一致
+     * @return Excel 数据列表
+     * @throws IOException 读取上传文件流失败的情况
+     */
+    public static <T> List<T> read(MultipartFile file, Class<T> head, int maxRows) throws IOException {
+        if (file == null || file.isEmpty()) {
+            throw new ServiceException(GlobalErrorCodeConstants.BAD_REQUEST.getCode(), "上传文件不能为空");
         }
+        if (file.getSize() > DEFAULT_MAX_IMPORT_BYTES) {
+            throw new ServiceException(GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                    "导入文件大小不能超过 10MB");
+        }
+        int effectiveMaxRows = Math.max(1, maxRows);
+        List<T> rows = new ArrayList<>();
+        // 增加 try-with-resources 处理，兼容 Windows 场景；仅读取首个工作表并在超行时立即中止。
+        try (InputStream inputStream = file.getInputStream()) {
+            FastExcelFactory.read(inputStream, head, new ReadListener<T>() {
+                        @Override
+                        public void invoke(T data, AnalysisContext context) {
+                            if (rows.size() >= effectiveMaxRows) {
+                                throw new ServiceException(GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                                        "单次最多导入 " + effectiveMaxRows + " 条数据，请分批上传");
+                            }
+                            rows.add(data);
+                        }
+
+                        @Override
+                        public void doAfterAllAnalysed(AnalysisContext context) {
+                            // 流式读取完成，无需额外收尾
+                        }
+                    })
+                    .autoCloseStream(false)
+                    .sheet(0)
+                    .doRead();
+        } catch (ExcelAnalysisException ex) {
+            if (ex.getCause() instanceof ServiceException serviceEx) {
+                throw serviceEx;
+            }
+            throw ex;
+        }
+        return rows;
     }
 
     /**

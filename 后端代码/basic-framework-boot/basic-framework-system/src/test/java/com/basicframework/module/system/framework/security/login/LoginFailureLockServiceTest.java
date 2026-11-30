@@ -194,4 +194,23 @@ class LoginFailureLockServiceTest {
         assertThat(lockService.isLocked("Admin")).isFalse();
     }
 
+    /** 验证跨平台同名账号的失败计数与锁定状态完全隔离，防止 business_admin 登录尝试锁定 super_admin 同名账号。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    void isolatesLockoutAcrossAdminPlatformsForSameUsername() {
+        securityProperties.setRedisUnavailableStrategy(RedisUnavailableStrategy.LOCAL_FALLBACK);
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), anyString()))
+                .thenThrow(new IllegalStateException("redis down"));
+        doThrow(new IllegalStateException("redis down")).when(valueOperations)
+                .set(anyString(), eq("1"), anyLong(), eq(TimeUnit.MILLISECONDS));
+        when(stringRedisTemplate.hasKey(anyString())).thenThrow(new IllegalStateException("redis down"));
+
+        lockService.recordFailure("business_admin", "admin");
+        lockService.recordFailure("business_admin", "admin");
+        lockService.recordFailure("business_admin", "admin");
+
+        assertThat(lockService.isLocked("business_admin", "admin")).isTrue();
+        assertThat(lockService.isLocked("super_admin", "admin")).isFalse();
+    }
+
 }

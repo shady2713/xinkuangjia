@@ -2975,6 +2975,10 @@
             "description" : "用户头像",
             "type" : "string"
           },
+          "currentPassword" : {
+            "description" : "当前密码（SM2 密文，修改绑定手机号时必填）",
+            "type" : "string"
+          },
           "email" : {
             "description" : "用户邮箱",
             "type" : "string"

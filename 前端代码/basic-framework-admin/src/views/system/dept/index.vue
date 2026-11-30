@@ -42,6 +42,7 @@ defineOptions({ name: 'SystemDept' });
 
 const loading = ref(false);
 const rawList = ref<DeptItem[]>([]);
+const fullDeptList = ref<DeptItem[]>([]);
 const users = ref<UserSimple[]>([]);
 const userMap = computed(() =>
   new Map(users.value.map((u) => [String(u.id), u.nickname])),
@@ -49,8 +50,11 @@ const userMap = computed(() =>
 const treeList = computed(() =>
   handleTree(rawList.value as { id: number | string; parentId?: number | string }[]),
 );
+const fullTreeList = computed(() =>
+  handleTree(fullDeptList.value as { id: number | string; parentId?: number | string }[]),
+);
 const parentOptions = computed(() => [
-  { id: 0, name: '顶级部门', children: treeList.value },
+  { id: 0, name: '顶级部门', children: fullTreeList.value },
 ]);
 
 const query = reactive({
@@ -82,13 +86,26 @@ const formRules: FormRules = {
   email: [emailRule(), maxLenRule('邮箱', FIELD_LIMITS.EMAIL)],
 };
 
+async function loadFullDeptTree() {
+  try {
+    fullDeptList.value = await getDeptListApi({});
+  } catch (error) {
+    notifyUnhandledError(error);
+  }
+}
+
 async function loadList() {
   loading.value = true;
   try {
-    rawList.value = await getDeptListApi({
-      name: query.name.trim() || undefined,
+    const trimmedName = query.name.trim();
+    const list = await getDeptListApi({
+      name: trimmedName || undefined,
       status: query.status,
     });
+    rawList.value = list;
+    if (!trimmedName && query.status === undefined) {
+      fullDeptList.value = list;
+    }
   } catch (error) {
     notifyUnhandledError(error);
   } finally {
@@ -149,11 +166,12 @@ async function submitForm() {
   if (!valid) return;
   formSubmitting.value = true;
   try {
+    const isEdit = Boolean(form.id);
     const payload = {
       ...form,
       name: form.name.trim(),
-      phone: form.phone.trim() || undefined,
-      email: form.email.trim() || undefined,
+      phone: isEdit ? form.phone.trim() : form.phone.trim() || undefined,
+      email: isEdit ? form.email.trim() : form.email.trim() || undefined,
     };
     if (form.id) {
       await updateDeptApi(payload);
@@ -162,7 +180,7 @@ async function submitForm() {
     }
     ElMessage.success(form.id ? '修改成功' : '新增成功');
     formVisible.value = false;
-    await loadList();
+    await Promise.all([loadList(), loadFullDeptTree()]);
   } catch (error) {
     notifyUnhandledError(error);
   } finally {
@@ -175,7 +193,7 @@ async function handleDelete(row: DeptItem) {
   try {
     await deleteDeptApi(row.id);
     ElMessage.success('删除成功');
-    await loadList();
+    await Promise.all([loadList(), loadFullDeptTree()]);
   } catch (error) {
     notifyUnhandledError(error);
   }

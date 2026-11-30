@@ -5,6 +5,7 @@ import com.basicframework.framework.mybatis.core.mapper.BaseMapperX;
 import com.basicframework.framework.mybatis.core.query.LambdaQueryWrapperX;
 import com.basicframework.module.system.controller.admin.logger.vo.loginlog.LoginLogPageReqVO;
 import com.basicframework.module.system.dal.dataobject.logger.LoginLogDO;
+import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import com.basicframework.module.system.enums.logger.LoginResultEnum;
 import lombok.Data;
 import org.apache.ibatis.annotations.Mapper;
@@ -30,6 +31,43 @@ public interface LoginLogMapper extends BaseMapperX<LoginLogDO> {
      * @return 查询结果
      */
     default PageResult<LoginLogDO> selectPage(LoginLogPageReqVO reqVO) {
+        return selectPage(reqVO, buildBaseQuery(reqVO));
+    }
+
+    /**
+     * 按操作者管理平台及部门数据权限分页查询登录日志。
+     *
+     * @param reqVO 分页条件
+     * @param operatorPlatformType 操作者管理平台类型
+     * @param includeUnattributed 是否允许查看无归属用户（user_id 为空或 0）的失败审计，仅全范围 super_admin 可见
+     * @return 过滤后的登录日志分页
+     */
+    default PageResult<LoginLogDO> selectPageByPlatform(LoginLogPageReqVO reqVO,
+                                                        String operatorPlatformType,
+                                                        boolean includeUnattributed) {
+        LambdaQueryWrapperX<LoginLogDO> query = buildBaseQuery(reqVO);
+        applyPlatformFilter(query, operatorPlatformType, includeUnattributed);
+        return selectPage(reqVO, query);
+    }
+
+    /**
+     * 按操作者管理平台及部门数据权限查询单条登录日志。
+     *
+     * @param id 登录日志编号
+     * @param operatorPlatformType 操作者管理平台类型
+     * @param includeUnattributed 是否允许查看无归属用户的失败审计
+     * @return 符合可见性边界的登录日志；不可见或不存在时返回 null
+     */
+    default LoginLogDO selectByIdByPlatform(Long id,
+                                            String operatorPlatformType,
+                                            boolean includeUnattributed) {
+        LambdaQueryWrapperX<LoginLogDO> query = new LambdaQueryWrapperX<LoginLogDO>()
+                .eq(LoginLogDO::getId, id);
+        applyPlatformFilter(query, operatorPlatformType, includeUnattributed);
+        return selectOne(query);
+    }
+
+    private static LambdaQueryWrapperX<LoginLogDO> buildBaseQuery(LoginLogPageReqVO reqVO) {
         var query = new LambdaQueryWrapperX<LoginLogDO>()
                 .likeIfPresent(LoginLogDO::getUserIp, reqVO.getUserIp())
                 .likeIfPresent(LoginLogDO::getUsername, reqVO.getUsername())
@@ -40,7 +78,27 @@ public interface LoginLogMapper extends BaseMapperX<LoginLogDO> {
             query.gt(LoginLogDO::getResult, LoginResultEnum.SUCCESS.getResult());
         }
         query.orderByDesc(LoginLogDO::getId); // 降序
-        return selectPage(reqVO, query);
+        return query;
+    }
+
+    private static void applyPlatformFilter(LambdaQueryWrapperX<LoginLogDO> query,
+                                            String operatorPlatformType,
+                                            boolean includeUnattributed) {
+        String normalizedPlatform = AdminPlatformTypeEnum.defaultType(operatorPlatformType);
+        if (AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedPlatform)) {
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_login_log.user_id"
+                            + " AND u.deleted = 0 AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
+                    normalizedPlatform, "");
+        } else if (includeUnattributed) {
+            query.apply("(system_login_log.user_id IS NULL OR system_login_log.user_id = 0"
+                            + " OR EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_login_log.user_id"
+                            + " AND u.deleted = 0 AND u.user_type = {0}))",
+                    normalizedPlatform);
+        } else {
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_login_log.user_id"
+                            + " AND u.deleted = 0 AND u.user_type = {0})",
+                    normalizedPlatform);
+        }
     }
 
     /**

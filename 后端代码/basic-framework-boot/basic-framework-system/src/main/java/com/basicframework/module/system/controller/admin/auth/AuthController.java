@@ -100,7 +100,7 @@ public class AuthController {
     @PermitAll
     @Operation(summary = "使用账号密码登录")
     public CommonResult<AuthLoginRespVO> login(@RequestBody @Valid AuthLoginReqVO reqVO) {
-        authService.precheckLogin(reqVO);
+        authService.precheckLogin(reqVO, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
         reqVO.setPassword(sm2PasswordTransportService.decryptLoginPassword(reqVO.getPassword()));
         return success(authService.login(reqVO));
     }
@@ -115,7 +115,7 @@ public class AuthController {
     @PermitAll
     @Operation(summary = "超级管理平台账号密码登录")
     public CommonResult<AuthLoginRespVO> superAdminLogin(@RequestBody @Valid AuthLoginReqVO reqVO) {
-        authService.precheckLogin(reqVO);
+        authService.precheckLogin(reqVO, AdminPlatformTypeEnum.SUPER_ADMIN.getType());
         reqVO.setPassword(sm2PasswordTransportService.decryptLoginPassword(reqVO.getPassword()));
         return success(authService.superAdminLogin(reqVO));
     }
@@ -226,7 +226,12 @@ public class AuthController {
     @Operation(summary = "重置密码")
     public CommonResult<Boolean> resetPassword(@RequestBody @Valid AuthResetPasswordReqVO reqVO) {
         authService.precheckSmsAttempt(reqVO.getMobile());
-        reqVO.setPassword(sm2PasswordTransportService.decryptPassword(reqVO.getPassword()));
+        try {
+            reqVO.setPassword(sm2PasswordTransportService.decryptPassword(reqVO.getPassword()));
+        } catch (com.basicframework.framework.common.exception.ServiceException ex) {
+            authService.recordSmsAttemptFailure(reqVO.getMobile());
+            throw ex;
+        }
         authService.resetPassword(reqVO);
         return success(true);
     }

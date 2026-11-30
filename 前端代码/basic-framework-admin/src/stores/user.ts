@@ -25,6 +25,7 @@ import {
   passwordChangeRequiredFlag,
   sessionId,
   setLoginTokens,
+  setPasswordChangeRequired,
 } from '@/utils/token';
 
 export const useUserStore = defineStore('user', () => {
@@ -75,6 +76,9 @@ export const useUserStore = defineStore('user', () => {
     const info = await getPermissionInfoApi();
     assertSession(startId);
     userInfo.value = info.user ?? null;
+    if (typeof info.user?.passwordChangeRequired === 'boolean') {
+      setPasswordChangeRequired(info.user.passwordChangeRequired, startId);
+    }
     roles.value = info.roles ?? [];
     permissions.value = info.permissions ?? [];
     menus.value = info.menus ?? [];
@@ -86,7 +90,12 @@ export const useUserStore = defineStore('user', () => {
     const startId = getSessionId();
     const info = await getPermissionInfoApi();
     assertSession(startId);
-    if (info.user) userInfo.value = info.user;
+    if (info.user) {
+      userInfo.value = info.user;
+      if (typeof info.user.passwordChangeRequired === 'boolean') {
+        setPasswordChangeRequired(info.user.passwordChangeRequired, startId);
+      }
+    }
   }
 
   /** Self-service password change bound to owner; signs that login out locally on success, false if no longer current. */

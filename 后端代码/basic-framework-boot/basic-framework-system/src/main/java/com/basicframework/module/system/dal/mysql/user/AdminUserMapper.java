@@ -128,6 +128,18 @@ public interface AdminUserMapper extends BaseMapperX<AdminUserDO> {
     }
 
     /**
+     * 按主键加排他行锁查询用户，用于与改密、停用、删除及令牌刷新串行化，遵循 system_users -> refresh_token -> access_token 锁序。
+     *
+     * @param id 用户主键
+     * @return 锁定后的用户记录；不存在时返回 null
+     */
+    default AdminUserDO selectByIdForUpdate(Long id) {
+        return selectOne(new LambdaQueryWrapperX<AdminUserDO>()
+                .eq(AdminUserDO::getId, id)
+                .last("FOR UPDATE"));
+    }
+
+    /**
      * 按管理平台统计账号总数（业务平台自动兼容历史空 user_type 记录）。
      */
     default Long selectCountByPlatform(String userType, Integer status) {

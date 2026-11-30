@@ -131,6 +131,12 @@ public class AdminUserServiceImpl implements AdminUserService {
         if (updateReqVO.getId() == null) {
             throw exception(USER_NOT_EXISTS);
         }
+        if (Objects.equals(SecurityFrameworkUtils.getLoginUserId(), updateReqVO.getId())
+                && CommonStatusEnum.isDisable(updateReqVO.getStatus())) {
+            throw com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0(
+                    com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                    "不允许停用当前登录账号");
+        }
         updateReqVO.setPassword(null); // 特殊：此处不更新密码
         String resolvedUserType = AdminPlatformTypeEnum.defaultType(userType);
         // 1. 校验正确性
@@ -172,16 +178,48 @@ public class AdminUserServiceImpl implements AdminUserService {
      * @param reqVO 请求参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void updateUserProfile(Long id, UserProfileUpdateReqVO reqVO) {
         // 个人资料自助修改需忽略部门数据权限，防止 deptId 为空用户被锁死且确保手机号/邮箱全库唯一。
         DataPermissionUtils.executeIgnore(() -> {
-            validateUserExists(id);
+            AdminUserDO currentUser = validateUserExists(id);
+            boolean mobileChanging = reqVO.getMobile() != null
+                    && !Objects.equals(StrUtil.trimToEmpty(reqVO.getMobile()), StrUtil.trimToEmpty(currentUser.getMobile()));
+            if (mobileChanging) {
+                verifyCurrentPasswordForSensitiveProfileChange(id, reqVO.getCurrentPassword());
+            }
             validateEmailUnique(id, reqVO.getEmail());
             validateMobileUnique(id, reqVO.getMobile());
             AdminUserDO updateUser = BeanUtils.toBean(reqVO, AdminUserDO.class);
             updateUser.setId(id);
             userMapper.updateById(updateUser);
         });
+    }
+
+    private void verifyCurrentPasswordForSensitiveProfileChange(Long userId, String currentPassword) {
+        String lockKey = "profile-pwd:" + userId;
+        LoginFailureLockService lockService = loginFailureLockServiceProvider != null
+                ? loginFailureLockServiceProvider.getIfAvailable() : null;
+        if (lockService != null) {
+            lockService.assertNotLocked(lockKey);
+        }
+        if (StrUtil.isBlank(currentPassword)) {
+            if (lockService != null) {
+                lockService.recordFailure(lockKey);
+            }
+            throw exception(USER_PASSWORD_FAILED);
+        }
+        try {
+            validateOldPassword(userId, currentPassword);
+        } catch (ServiceException ex) {
+            if (lockService != null) {
+                lockService.recordFailure(lockKey);
+            }
+            throw ex;
+        }
+        if (lockService != null) {
+            lockService.clearFailures(lockKey);
+        }
     }
 
     /**
@@ -321,6 +359,12 @@ public class AdminUserServiceImpl implements AdminUserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void updateUserStatus(Long id, Integer status, String userType) {
+        if (Objects.equals(SecurityFrameworkUtils.getLoginUserId(), id)
+                && CommonStatusEnum.isDisable(status)) {
+            throw com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0(
+                    com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                    "不允许停用当前登录账号");
+        }
         // 平台归属和用户存在性必须在写入前由 Service 一并校验。
         validateUserForPlatform(id, userType);
         // 更新状态
@@ -345,6 +389,11 @@ public class AdminUserServiceImpl implements AdminUserService {
     @OperateLog(type = SYSTEM_USER_TYPE, subType = SYSTEM_USER_DELETE_SUB_TYPE, bizId = "#id",
             action = SYSTEM_USER_DELETE_SUCCESS)
     public void deleteUser(Long id, String userType) {
+        if (Objects.equals(SecurityFrameworkUtils.getLoginUserId(), id)) {
+            throw com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0(
+                    com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                    "不允许删除当前登录账号");
+        }
         // 1. 校验用户存在并属于当前管理平台
         validateUserForPlatform(id, userType);
 
@@ -371,6 +420,12 @@ public class AdminUserServiceImpl implements AdminUserService {
         List<Long> validatedIds = validateUserListForPlatform(ids, userType);
         if (validatedIds.isEmpty()) {
             return;
+        }
+        Long loginUserId = SecurityFrameworkUtils.getLoginUserId();
+        if (loginUserId != null && validatedIds.contains(loginUserId)) {
+            throw com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0(
+                    com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST.getCode(),
+                    "不允许删除当前登录账号");
         }
         userMapper.deleteByIds(validatedIds);
 
@@ -476,6 +531,14 @@ public class AdminUserServiceImpl implements AdminUserService {
     @Override
     public AdminUserDO validateUserManageable(Long id, String userType) {
         return validateUserForPlatform(id, userType);
+    }
+
+    @Override
+    public AdminUserDO lockAndGetUser(Long id) {
+        if (id == null) {
+            return null;
+        }
+        return DataPermissionUtils.executeIgnore(() -> userMapper.selectByIdForUpdate(id));
     }
 
     /**
@@ -591,19 +654,46 @@ public class AdminUserServiceImpl implements AdminUserService {
      */
     private AdminUserDO validateUserForCreateOrUpdate(Long id, String username, String mobile, String email,
                                                Long deptId, String userType) {
+        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
+        if (operatorId == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
         AdminUserDO user = validateUserExists(id);
         String resolvedUserType = AdminPlatformTypeEnum.defaultType(
                 user != null && StrUtil.isBlank(userType) ? user.getUserType() : userType);
         if (user != null) {
             validateUserPlatform(user, resolvedUserType);
         }
-        deptService.validateDeptList(singleton(deptId));
+        if (deptId == null) {
+            validateOperatorCanAssignNullDept(operatorId);
+        } else {
+            deptService.validateDeptList(singleton(deptId));
+        }
         DataPermissionUtils.executeIgnore(() -> {
             validateUsernameUnique(id, username, resolvedUserType);
             validateMobileUnique(id, mobile);
             validateEmailUnique(id, email);
         });
         return user;
+    }
+
+    /**
+     * 仅允许超级管理员或具备全部数据范围（ALL）的管理员创建/更新无部门归属（deptId 为空）账号，
+     * 防止部门受限管理员制造脱离部门管辖的孤儿账号或将用户移出可管范围。
+     */
+    private void validateOperatorCanAssignNullDept(Long operatorId) {
+        PermissionService permissionService = permissionServiceProvider != null
+                ? permissionServiceProvider.getIfAvailable() : null;
+        if (permissionService == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        if (permissionService.hasAnyRoles(operatorId, RoleCodeEnum.SUPER_ADMIN.getCode())) {
+            return;
+        }
+        var dataPerm = permissionService.getDeptDataPermission(operatorId);
+        if (dataPerm == null || !Boolean.TRUE.equals(dataPerm.getAll())) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
     }
 
     /**
@@ -815,6 +905,10 @@ public class AdminUserServiceImpl implements AdminUserService {
         }
         // 初始密码同样必须满足密码复杂度，并在循环外一次性计算 BCrypt 摘要，避免批量导入按行重复哈希。
         validatePasswordPolicy(initPassword);
+        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
+        if (operatorId == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
         String encodedInitPassword = encodePassword(initPassword);
         String importUserType = getLoginUserTypeOrDefault();
 
@@ -851,9 +945,18 @@ public class AdminUserServiceImpl implements AdminUserService {
                 deptId = depts.get(0).getId();
             }
 
-            // 2.1.3 优先查询同平台存量账号，以便在更新分支按其真实主键核验邮箱/手机号唯一性与可见范围
+            // 2.1.3 优先查询同平台存量账号；不支持更新时直接返回账号已存在，避免泄露跨部门或超管角色边界差异。
             AdminUserDO existUser = DataPermissionUtils.executeIgnore(
                     () -> userMapper.selectByUsernameAndUserType(importUser.getUsername(), importUserType));
+            if (existUser != null && !isUpdateSupport) {
+                respVO.getFailureUsernames().put(importUser.getUsername(), USER_USERNAME_EXISTS.getMsg());
+                return;
+            }
+            if (existUser != null && Objects.equals(operatorId, existUser.getId())
+                    && CommonStatusEnum.isDisable(importUser.getStatus())) {
+                respVO.getFailureUsernames().put(importUser.getUsername(), "不允许停用当前登录账号");
+                return;
+            }
             try {
                 validateUserForCreateOrUpdate(existUser != null ? existUser.getId() : null,
                         null, importUser.getMobile(), importUser.getEmail(),
@@ -874,11 +977,7 @@ public class AdminUserServiceImpl implements AdminUserService {
                 respVO.getCreateUsernames().add(importUser.getUsername());
                 return;
             }
-            // 2.2.2 已存在时按更新开关更新，若状态变更为停用则发布下线事件清理令牌
-            if (!isUpdateSupport) {
-                respVO.getFailureUsernames().put(importUser.getUsername(), USER_USERNAME_EXISTS.getMsg());
-                return;
-            }
+            // 2.2.2 已存在且允许更新，若状态变更为停用则发布下线事件清理令牌
             AdminUserDO updateUser = BeanUtils.toBean(importUser, AdminUserDO.class);
             updateUser.setId(existUser.getId());
             updateUser.setDeptId(deptId);

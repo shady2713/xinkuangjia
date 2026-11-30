@@ -94,12 +94,23 @@ aj:
     aes-status: ${CAPTCHA_AES_STATUS:false}
     water-mark: basic-framework
     interference-options: 0
-    req-frequency-limit-enable: false
+    req-frequency-limit-enable: true
     req-get-lock-limit: 5
     req-get-lock-seconds: 10
     req-get-minute-limit: 30
     req-check-minute-limit: 60
     req-verify-minute-limit: 60
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
 
 basic-framework:
   info:
@@ -136,9 +147,15 @@ basic-framework:
     admin-ui:
       url: ${ADMIN_UI_URL:http://localhost:5175}
     cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5175,http://127.0.0.1:5175}
+    # 显式受信任反向代理网段（默认环回 + Docker 容器网段，防止内网 10.x/192.168.x 客户端伪造 X-Forwarded-For）
+    trusted-proxies: ${TRUSTED_PROXIES:127.0.0.1/32,::1/128,172.16.0.0/12}
   xss:
     enable: true
+    # OAuth2 令牌签发入口携带随机 client_secret，禁止 HTML 实体清洗破坏凭据
+    exclude-urls:
+      - /system/oauth2/token
   security:
+    token-parameter: ${SECURITY_TOKEN_PARAMETER:}
     permit-all-urls: []
     # 密码传输使用 SM2（C1C3C2）。私钥只从环境变量注入，缺失或格式错误时启动失败。
     sm2:
@@ -146,7 +163,7 @@ basic-framework:
       timestamp-window: ${SM2_TIMESTAMP_WINDOW:5m}
       nonce-ttl: ${SM2_NONCE_TTL:10m}
       replay-check-enabled: ${SM2_REPLAY_CHECK_ENABLED:true}
-    # 登录失败锁定：按账号计数，成功登录清零；锁定时返回通用提示。
+    # 登录失败锁定：按平台与账号联合计数，成功登录清零；锁定时返回通用提示。
     login-lock:
       enabled: ${LOGIN_LOCK_ENABLED:true}
       max-failures: ${LOGIN_LOCK_MAX_FAILURES:5}
@@ -167,7 +184,7 @@ basic-framework:
     # Redis 不可用时的降级策略：local-fallback（默认，单实例内存兜底）或 fail-closed。
     redis-unavailable-strategy: ${REDIS_UNAVAILABLE_STRATEGY:local-fallback}
   captcha:
-    enable: true
+    enable: ${CAPTCHA_ENABLE:true}
   swagger:
     title: ${SWAGGER_TITLE:basic-framework API}
     description: ${SWAGGER_DESCRIPTION:Admin and app API documentation}

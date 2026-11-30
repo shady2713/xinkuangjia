@@ -149,6 +149,14 @@ public interface AdminUserService {
     AdminUserDO getUser(Long id);
 
     /**
+     * 在忽略数据权限过滤的前提下对指定用户加排他行锁并读取最新状态，用于串行化令牌签发、刷新与吊销。
+     *
+     * @param id 用户编号
+     * @return 用户对象；不存在时返回 {@code null}
+     */
+    AdminUserDO lockAndGetUser(Long id);
+
+    /**
      * 查询当前管理平台可访问的用户。
      *
      * @param id 用户编号

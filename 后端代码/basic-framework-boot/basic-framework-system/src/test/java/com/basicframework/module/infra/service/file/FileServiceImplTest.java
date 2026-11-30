@@ -205,7 +205,7 @@ class FileServiceImplTest {
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
 
-        // 非上传人且无 infra:file:query 权限被拒绝；具备 infra:file:query 权限放行。
+        // 非上传人且无 infra:file:query 权限被拒绝；具备 infra:file:query 但跨平台/无权管理上传人同样拒绝；同平台放行。
         PermissionCommonApi permissionApi = mock(PermissionCommonApi.class);
         ReflectionTestUtils.setField(fileService, "permissionCommonApi", permissionApi);
         setLoginUser(20L);
@@ -215,6 +215,12 @@ class FileServiceImplTest {
                         ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
 
         when(permissionApi.hasAnyPermissions(20L, "infra:file:query")).thenReturn(true);
+        when(permissionApi.canManageCreatorResource(20L, "10")).thenReturn(false);
+        assertThatThrownBy(() -> fileService.presignPrivateGetUrl(501L, null))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
+
+        when(permissionApi.canManageCreatorResource(20L, "10")).thenReturn(true);
         when(fileStorageService.presignPrivateGetUrl(privateFile.getPath(), 900)).thenReturn("https://signed/900");
         assertThat(fileService.presignPrivateGetUrl(501L, null)).isEqualTo("https://signed/900");
 
@@ -245,6 +251,41 @@ class FileServiceImplTest {
         assertThat(FilePathUtils.isPrivateObjectPath("public/private/a.png")).isFalse();
         assertThat(FilePathUtils.isPrivateObjectPath("Private/a.pdf")).isTrue();
         assertThat(FilePathUtils.isPrivateObjectPath("avatar/a.png")).isFalse();
+    }
+
+    /** 验证 getFile、deleteFile、deleteFileList 强制校验创建人归属与跨平台隔离，并先删 DB 再删存储。 */
+    @Test
+    void getAndDeleteFileEnforceCrossPlatformIsolation() throws Exception {
+        PermissionCommonApi permissionApi = mock(PermissionCommonApi.class);
+        ReflectionTestUtils.setField(fileService, "permissionCommonApi", permissionApi);
+
+        FileDO otherPlatformFile = new FileDO();
+        otherPlatformFile.setId(601L);
+        otherPlatformFile.setPath("2026/other.png");
+        otherPlatformFile.setCreator("99");
+        when(fileMapper.selectById(601L)).thenReturn(otherPlatformFile);
+        when(fileMapper.selectByIds(java.util.Set.of(601L))).thenReturn(java.util.List.of(otherPlatformFile));
+
+        setLoginUser(20L);
+        when(permissionApi.canManageCreatorResource(20L, "99")).thenReturn(false);
+
+        assertThatThrownBy(() -> fileService.getFile(601L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> fileService.deleteFile(601L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> fileService.deleteFileList(java.util.List.of(601L)))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(FILE_ACCESS_DENIED.getCode()));
+        verify(fileMapper, never()).deleteById(601L);
+        verify(fileStorageService, never()).delete("2026/other.png");
+
+        when(permissionApi.canManageCreatorResource(20L, "99")).thenReturn(true);
+        assertThat(fileService.getFile(601L)).isSameAs(otherPlatformFile);
+        fileService.deleteFile(601L);
+        verify(fileMapper).deleteById(601L);
+        verify(fileStorageService).delete("2026/other.png");
     }
 
     /** 验证私有附件上传入库时持久化空 URL，不落库短期预签名凭据。 */

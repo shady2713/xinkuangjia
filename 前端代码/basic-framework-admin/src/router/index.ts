@@ -16,6 +16,7 @@ import {
 
 import type { MenuRouteItem } from '@/api/auth';
 import { getAppConfig } from '@/config/app';
+import { useAppStore } from '@/stores/app';
 import { useDictStore } from '@/stores/dict';
 import { useTabsStore } from '@/stores/tabs';
 import { useUserStore } from '@/stores/user';
@@ -115,6 +116,7 @@ export function clearDynamicRoutes(): void {
 }
 
 export function syncSessionRoutes(pinia: Pinia): void {
+  const app = useAppStore(pinia);
   const tabs = useTabsStore(pinia);
   const dict = useDictStore(pinia);
   watch(loginSession, (current, previous) => {
@@ -123,6 +125,7 @@ export function syncSessionRoutes(pinia: Pinia): void {
     // Capture before resets: a local fresh login is left to LoginView; storage-driven ones redirect.
     const fromStorage = isSessionFromStorage();
     clearDynamicRoutes();
+    app.resetLockScreen();
     tabs.reset();
     dict.reset();
     // Local sign-in and sign-out actions navigate after their own request completes.
@@ -222,6 +225,9 @@ router.beforeEach(async (to, from) => {
       if (getSessionId() !== owner) return false;
       registerMenuRoutes(info.menus ?? []);
       userStore.markRoutesLoaded(true);
+      if (userStore.passwordChangeRequired && to.path !== '/profile/change-password') {
+        return { path: '/profile/change-password', replace: true };
+      }
       if (!userStore.passwordChangeRequired) {
         void dictStore.ensureLoaded().catch(() => {
           // Request errors have already been handled by the transport.

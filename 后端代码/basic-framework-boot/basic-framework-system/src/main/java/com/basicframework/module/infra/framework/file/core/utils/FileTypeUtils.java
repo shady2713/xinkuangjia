@@ -141,6 +141,12 @@ public final class FileTypeUtils {
         return StrUtil.isNotEmpty(extension) && ALLOWED_EXTENSIONS.contains(extension);
     }
 
+    private static final Set<String> DANGEROUS_CONTENT_MIME_TYPES = Set.of(
+            "image/svg+xml", "text/html", "application/xhtml+xml",
+            "application/javascript", "text/javascript",
+            "application/x-executable", "application/x-dosexec",
+            "application/x-sh", "application/x-elf", "application/x-mach-binary");
+
     /**
      * 校验上传文件的后缀和识别出的 MIME 是否都在允许范围内。
      *
@@ -153,19 +159,16 @@ public final class FileTypeUtils {
         if (StrUtil.isEmpty(extension) || !ALLOWED_EXTENSIONS.contains(extension)) {
             return false;
         }
-        // 对光栅图片后缀与纯文本后缀优先基于纯字节检测真实内容类型，阻止把 SVG/HTML 改名为 .png/.txt 混入。
-        String detectedMime;
-        if (IMAGE_EXTENSIONS.contains(extension) || "txt".equals(extension)) {
-            String contentOnlyMime = StrUtil.nullToDefault(getMineType(data), "").toLowerCase(Locale.ROOT);
-            if ("image/svg+xml".equals(contentOnlyMime)
-                    || "text/html".equals(contentOnlyMime)
-                    || "application/xhtml+xml".equals(contentOnlyMime)) {
-                return false;
-            }
-            detectedMime = StrUtil.nullToDefault(getMineType(data, fileName), "").toLowerCase(Locale.ROOT);
-        } else {
-            detectedMime = StrUtil.nullToDefault(getMineType(data, fileName), "").toLowerCase(Locale.ROOT);
+        String contentOnlyMime = normalizeMimeType(getMineType(data));
+        if (DANGEROUS_CONTENT_MIME_TYPES.contains(contentOnlyMime)) {
+            return false;
         }
+        // 非纯文本后缀必须具备可识别的二进制魔数，禁止任意二进制或文本脚本改后缀伪装成图片/PDF/Office/音视频/ZIP。
+        if (!"txt".equals(extension)
+                && ("application/octet-stream".equals(contentOnlyMime) || "text/plain".equals(contentOnlyMime))) {
+            return false;
+        }
+        String detectedMime = normalizeMimeType(getMineType(data, fileName));
         return isExtensionAndMimeMatched(extension, detectedMime);
     }
 

@@ -1,17 +1,27 @@
 package com.basicframework.module.system.service.logger;
 
 import cn.hutool.core.util.StrUtil;
-import com.basicframework.framework.common.pojo.PageResult;
-import com.basicframework.framework.common.enums.UserTypeEnum;
-import com.basicframework.framework.common.util.object.BeanUtils;
 import com.basicframework.framework.common.biz.system.logger.dto.OperateLogCreateReqDTO;
+import com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
+import com.basicframework.framework.common.enums.UserTypeEnum;
+import com.basicframework.framework.common.pojo.PageResult;
+import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.datapermission.core.util.DataPermissionUtils;
+import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.controller.admin.logger.vo.operatelog.OperateLogPageReqVO;
 import com.basicframework.module.system.dal.dataobject.logger.OperateLogDO;
+import com.basicframework.module.system.dal.dataobject.user.AdminUserDO;
 import com.basicframework.module.system.dal.mysql.logger.OperateLogMapper;
+import com.basicframework.module.system.dal.mysql.user.AdminUserMapper;
+import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
+import com.basicframework.module.system.service.permission.PermissionService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.validation.annotation.Validated;
+
+import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
+import static com.basicframework.module.system.enums.ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED;
 
 /**
  * 操作日志 Service 实现类
@@ -34,6 +44,10 @@ public class OperateLogServiceImpl implements OperateLogService {
 
     @Resource
     private OperateLogMapper operateLogMapper;
+    @Resource
+    private AdminUserMapper adminUserMapper;
+    @Resource
+    private PermissionService permissionService;
 
     /**
      * 创建操作日志。
@@ -89,7 +103,11 @@ public class OperateLogServiceImpl implements OperateLogService {
      */
     @Override
     public OperateLogDO getOperateLog(Long id) {
-        return operateLogMapper.selectById(id);
+        if (id == null) {
+            return null;
+        }
+        OperatorLogScope scope = resolveOperatorScope();
+        return operateLogMapper.selectByIdByPlatform(id, scope.platformType(), scope.includeUnattributed());
     }
 
     /**
@@ -100,7 +118,27 @@ public class OperateLogServiceImpl implements OperateLogService {
      */
     @Override
     public PageResult<OperateLogDO> getOperateLogPage(OperateLogPageReqVO pageReqVO) {
-        return operateLogMapper.selectPage(pageReqVO);
+        OperatorLogScope scope = resolveOperatorScope();
+        return operateLogMapper.selectPageByPlatform(pageReqVO, scope.platformType(), scope.includeUnattributed());
+    }
+
+    private OperatorLogScope resolveOperatorScope() {
+        Long loginUserId = SecurityFrameworkUtils.getLoginUserId();
+        if (loginUserId == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        AdminUserDO operator = DataPermissionUtils.executeIgnore(() -> adminUserMapper.selectPlatformById(loginUserId));
+        if (operator == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        String platformType = AdminPlatformTypeEnum.defaultType(operator.getUserType());
+        DeptDataPermissionRespDTO permission = permissionService.getDeptDataPermission(loginUserId);
+        boolean includeUnattributed = AdminPlatformTypeEnum.SUPER_ADMIN.getType().equals(platformType)
+                && permission != null && Boolean.TRUE.equals(permission.getAll());
+        return new OperatorLogScope(platformType, includeUnattributed);
+    }
+
+    private record OperatorLogScope(String platformType, boolean includeUnattributed) {
     }
 
 }

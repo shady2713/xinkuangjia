@@ -20,10 +20,29 @@ import {
   getAccessToken,
   getRefreshToken,
   getSessionId,
-  loginSession,
   loginPlatformQuery,
+  loginSession,
+  setPasswordChangeRequired,
   setTokens,
 } from '@/utils/token';
+
+const SM2_KEY_INVALID_CODES = new Set([1_002_000_018, 1_002_003_012]);
+const PASSWORD_CHANGE_REQUIRED_CODE = 1_002_003_013;
+
+function handleBusinessErrorCode(code: number, config?: RetryableRequestConfig): void {
+  if (SM2_KEY_INVALID_CODES.has(code) && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('bf:sm2-key-invalid'));
+  }
+  if (code === PASSWORD_CHANGE_REQUIRED_CODE && config?._sessionId) {
+    if (setPasswordChangeRequired(true, config._sessionId) && typeof window !== 'undefined') {
+      const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+      const changePwdUrl = `${base}/profile/change-password`;
+      if (!window.location.pathname.endsWith('/profile/change-password')) {
+        window.location.replace(changePwdUrl);
+      }
+    }
+  }
+}
 
 export interface CommonResult<T = unknown> {
   code: number;
@@ -345,6 +364,7 @@ service.interceptors.response.use(
         if (jsonErr.code === 401) {
           return handleUnauthorized(config);
         }
+        handleBusinessErrorCode(jsonErr.code, config);
         const msg = jsonErr.msg || '导出失败';
         if (!config._silent) showErrorToast(msg);
         return Promise.reject(createHandledError(msg, !config._silent));
@@ -360,6 +380,7 @@ service.interceptors.response.use(
       if (body.code === 401) {
         return handleUnauthorized(config);
       }
+      handleBusinessErrorCode(body.code, config);
       const msg = body.msg || '操作失败';
       if (!config._silent) showErrorToast(msg);
       return Promise.reject(createHandledError(msg, !config._silent));
@@ -386,6 +407,7 @@ service.interceptors.response.use(
         if (blobErr.code === 401 && config) {
           return handleUnauthorized(config);
         }
+        handleBusinessErrorCode(blobErr.code, config);
         const blobMsg = blobErr.msg || resolveErrorMessage(error, '导出失败');
         if (!config?._silent) showErrorToast(blobMsg);
         return Promise.reject(createHandledError(blobMsg, !config?._silent));

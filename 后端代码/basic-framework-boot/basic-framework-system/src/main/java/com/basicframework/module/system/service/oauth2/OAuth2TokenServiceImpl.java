@@ -88,10 +88,11 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
     @Transactional(rollbackFor = Exception.class)
     public OAuth2AccessTokenDO createAccessToken(Long userId, Integer userType, String clientId, List<String> scopes) {
         OAuth2ClientDO clientDO = resolveClient(clientId);
+        AdminUserDO lockedUser = lockAndRequireEnabledAdminUser(userId, userType);
         // 创建刷新令牌
         OAuth2RefreshTokenDO refreshTokenDO = createOAuth2RefreshToken(userId, userType, clientDO, scopes);
         // 创建访问令牌
-        return createOAuth2AccessToken(refreshTokenDO, clientDO);
+        return createOAuth2AccessToken(refreshTokenDO, clientDO, lockedUser);
     }
 
     /**
@@ -129,10 +130,26 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
     @Override
     @Transactional(rollbackFor = Exception.class, noRollbackFor = ServiceException.class)
     public OAuth2AccessTokenDO refreshAccessToken(String refreshToken, String clientId) {
-        // 查询访问令牌
+        // 先无锁定位刷新令牌所属用户，再按 system_users -> refresh_token 固定锁序加锁，消除与改密/停用/删除的并发竞态和死锁。
+        OAuth2RefreshTokenDO initialRefreshToken = oauth2RefreshTokenMapper.selectByRefreshTokenNoLock(refreshToken);
+        if (initialRefreshToken == null) {
+            throw exception0(GlobalErrorCodeConstants.BAD_REQUEST.getCode(), "无效的刷新令牌");
+        }
+        if (isLegacyDefaultClient(initialRefreshToken.getClientId())) {
+            throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
+        }
+
+        AdminUserDO lockedUser = null;
+        boolean isAdminToken = UserTypeEnum.ADMIN.getValue().equals(initialRefreshToken.getUserType())
+                && initialRefreshToken.getUserId() != null && initialRefreshToken.getUserId() > 0;
+        if (isAdminToken) {
+            lockedUser = adminUserService.lockAndGetUser(initialRefreshToken.getUserId());
+        }
+
+        // 加行锁重新读取刷新令牌，确认在等待用户行锁期间未被并发吊销或删除。
         OAuth2RefreshTokenDO refreshTokenDO = oauth2RefreshTokenMapper.selectByRefreshToken(refreshToken);
         if (refreshTokenDO == null) {
-            throw exception0(GlobalErrorCodeConstants.BAD_REQUEST.getCode(), "无效的刷新令牌");
+            throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
         }
         if (isLegacyDefaultClient(refreshTokenDO.getClientId())) {
             throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
@@ -159,16 +176,13 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
             throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "刷新令牌已过期");
         }
         // 已停用或已删除的管理员账号不得继续通过刷新令牌换发新的访问令牌
-        if (UserTypeEnum.ADMIN.getValue().equals(refreshTokenDO.getUserType())) {
-            AdminUserDO user = adminUserService.getUser(refreshTokenDO.getUserId());
-            if (user == null || !CommonStatusEnum.ENABLE.getStatus().equals(user.getStatus())) {
-                oauth2RefreshTokenMapper.deleteById(refreshTokenDO.getId());
-                throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
-            }
+        if (isAdminToken && (lockedUser == null || !CommonStatusEnum.ENABLE.getStatus().equals(lockedUser.getStatus()))) {
+            oauth2RefreshTokenMapper.deleteById(refreshTokenDO.getId());
+            throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
         }
 
         // 创建访问令牌
-        return createOAuth2AccessToken(refreshTokenDO, clientDO);
+        return createOAuth2AccessToken(refreshTokenDO, clientDO, lockedUser);
     }
 
     /**
@@ -342,13 +356,17 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void removeAccessToken(Long userId, Integer userType) {
+        if (UserTypeEnum.ADMIN.getValue().equals(userType) && userId != null && userId > 0) {
+            // 统一按 system_users -> refresh_token -> access_token 顺序加锁，防止并发刷新或登录在吊销后重新写入孤儿令牌。
+            adminUserService.lockAndGetUser(userId);
+        }
+        oauth2RefreshTokenMapper.deleteByUserIdAndUserType(userId, userType);
         List<OAuth2AccessTokenDO> accessTokens = oauth2AccessTokenMapper.selectListByUserIdAndUserType(userId, userType);
         if (CollUtil.isNotEmpty(accessTokens)) {
             oauth2AccessTokenMapper.deleteByIds(convertSet(accessTokens, OAuth2AccessTokenDO::getId));
             Set<String> tokenValues = convertSet(accessTokens, OAuth2AccessTokenDO::getAccessToken);
             runAfterCommitOrNow(() -> oauth2AccessTokenRedisDAO.deleteList(tokenValues));
         }
-        oauth2RefreshTokenMapper.deleteByUserIdAndUserType(userId, userType);
     }
 
     /**
@@ -364,21 +382,62 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
     }
 
     /**
-     * 创建 OAuth2 访问令牌，并在事务提交后写入会话空闲活动标记。
+     * 对管理员账号加排他行锁并校验其仍处于启用状态。
      */
-    private OAuth2AccessTokenDO createOAuth2AccessToken(OAuth2RefreshTokenDO refreshTokenDO, OAuth2ClientDO clientDO) {
+    private AdminUserDO lockAndRequireEnabledAdminUser(Long userId, Integer userType) {
+        if (!UserTypeEnum.ADMIN.getValue().equals(userType) || userId == null || userId <= 0) {
+            return null;
+        }
+        AdminUserDO user = adminUserService.lockAndGetUser(userId);
+        if (user == null || !CommonStatusEnum.ENABLE.getStatus().equals(user.getStatus())) {
+            throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
+        }
+        return user;
+    }
+
+    /**
+     * 创建 OAuth2 访问令牌，在事务提交释放行锁前预写入 Redis 活动标记并注册回滚清理回调，消除并发刷新时的短暂 401 窗口。
+     */
+    private OAuth2AccessTokenDO createOAuth2AccessToken(OAuth2RefreshTokenDO refreshTokenDO,
+                                                        OAuth2ClientDO clientDO,
+                                                        AdminUserDO lockedUser) {
         OAuth2AccessTokenDO accessTokenDO = new OAuth2AccessTokenDO();
         accessTokenDO.setAccessToken(generateAccessToken());
         accessTokenDO.setUserId(refreshTokenDO.getUserId());
         accessTokenDO.setUserType(refreshTokenDO.getUserType());
-        accessTokenDO.setUserInfo(buildUserInfo(refreshTokenDO.getUserId(), refreshTokenDO.getUserType()));
+        accessTokenDO.setUserInfo(buildUserInfo(refreshTokenDO.getUserId(), refreshTokenDO.getUserType(), lockedUser));
         accessTokenDO.setClientId(clientDO.getClientId());
         accessTokenDO.setScopes(refreshTokenDO.getScopes());
         accessTokenDO.setRefreshToken(refreshTokenDO.getRefreshToken());
         accessTokenDO.setExpiresTime(LocalDateTime.now().plusSeconds(clientDO.getAccessTokenValiditySeconds()));
         oauth2AccessTokenMapper.insert(accessTokenDO);
-        runAfterCommitOrNow(() -> markActive(accessTokenDO));
+        markActiveWithRollbackCleanup(accessTokenDO);
         return accessTokenDO;
+    }
+
+    /**
+     * 立即写入新令牌的活动标记；若当前处于事务中且最终回滚，则清理预写入的活动标记。
+     */
+    private void markActiveWithRollbackCleanup(OAuth2AccessTokenDO accessTokenDO) {
+        markActive(accessTokenDO);
+        if (!isIdleCheckEnabled() || !isInternalSession(accessTokenDO.getClientId())) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            String tokenValue = accessTokenDO.getAccessToken();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        try {
+                            oauth2AccessTokenRedisDAO.deleteActive(tokenValue);
+                        } catch (RuntimeException ex) {
+                            log.warn("[markActiveWithRollbackCleanup][回滚清理活动标记失败: {}]", ex.getClass().getSimpleName());
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /**
@@ -401,14 +460,15 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
      *
      * @param userId 用户编号
      * @param userType 用户类型
+     * @param lockedUser 已锁定的管理员用户（可为空）
      * @return 用户信息
      */
-    private Map<String, String> buildUserInfo(Long userId, Integer userType) {
+    private Map<String, String> buildUserInfo(Long userId, Integer userType, AdminUserDO lockedUser) {
         if (userId == null || userId <= 0) {
             return Collections.emptyMap();
         }
         if (userType.equals(UserTypeEnum.ADMIN.getValue())) {
-            AdminUserDO user = adminUserService.getUser(userId);
+            AdminUserDO user = lockedUser != null ? lockedUser : adminUserService.getUser(userId);
             if (user == null) {
                 throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
             }

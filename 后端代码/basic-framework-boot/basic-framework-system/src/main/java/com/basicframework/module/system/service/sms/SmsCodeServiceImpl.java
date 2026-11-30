@@ -40,26 +40,41 @@ public class SmsCodeServiceImpl implements SmsCodeService {
 
     private static final int SMS_CODE_LENGTH = 6;
     private static final int SMS_CODE_BOUND = 1_000_000;
+    private static final int MAX_LOCAL_ENTRIES = 10_000;
+    private static final long DAILY_EXPIRE_SECONDS = Duration.ofHours(25).toSeconds();
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final DateTimeFormatter DAY_FORMATTER = DateTimeFormatter.BASIC_ISO_DATE;
 
     private static final String KEY_COOLDOWN = "sms:code:cooldown:";
     private static final String KEY_DAILY = "sms:code:daily:";
     private static final String KEY_VALUE = "sms:code:val:";
-    private static final String USED_MARKER = "__USED__";
+    private static final String USED_PREFIX = "__USED__:";
 
     /**
      * 原子校验并标记验证码已使用的 Lua 脚本：
-     * 返回值：1=消费成功，0=不存在，-1=已使用，-2=编码不匹配。
+     * 仅当提交的验证码与已消费的原验证码完全一致时才返回 -1（已使用），避免任意错码暴露最近消费状态。
+     * 返回值：1=消费成功，0=不存在，-1=已使用（同码重放），-2=编码不匹配。
      */
     private static final DefaultRedisScript<Long> CONSUME_CODE_SCRIPT = new DefaultRedisScript<>(
             "local val = redis.call('GET', KEYS[1])\n"
                     + "if not val then return 0 end\n"
-                    + "if val == '__USED__' then return -1 end\n"
+                    + "if val == '__USED__:' .. ARGV[1] then return -1 end\n"
+                    + "if string.sub(val, 1, 9) == '__USED__:' then return -2 end\n"
                     + "if val ~= ARGV[1] then return -2 end\n"
                     + "local ttl = redis.call('PTTL', KEYS[1])\n"
-                    + "if ttl and ttl > 0 then redis.call('PSETEX', KEYS[1], ttl, '__USED__') else redis.call('DEL', KEYS[1]) end\n"
+                    + "if ttl and ttl > 0 then redis.call('PSETEX', KEYS[1], ttl, '__USED__:' .. val) else redis.call('DEL', KEYS[1]) end\n"
                     + "return 1",
+            Long.class);
+
+    /**
+     * 原子递增日配额并保证 TTL 存在的 Lua 脚本，避免 INCR 与 EXPIRE 间崩溃导致永久无过期键。
+     */
+    private static final DefaultRedisScript<Long> INCREMENT_DAILY_SCRIPT = new DefaultRedisScript<>(
+            "local count = redis.call('INCR', KEYS[1])\n"
+                    + "if count == 1 or redis.call('TTL', KEYS[1]) < 0 then\n"
+                    + "  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))\n"
+                    + "end\n"
+                    + "return count",
             Long.class);
 
     @Resource
@@ -75,6 +90,7 @@ public class SmsCodeServiceImpl implements SmsCodeService {
     private final ConcurrentHashMap<String, LocalCodeEntry> localStore = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> localCooldowns = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> localDailyCounts = new ConcurrentHashMap<>();
+    private final Object localFallbackLock = new Object();
 
     private record LocalCodeEntry(String code, long expireAtMillis, boolean used) {
     }
@@ -107,10 +123,8 @@ public class SmsCodeServiceImpl implements SmsCodeService {
             }
             try {
                 String dailyKey = KEY_DAILY + LocalDate.now().format(DAY_FORMATTER) + ":" + mobileHash;
-                Long count = redisTemplate.opsForValue().increment(dailyKey);
-                if (count != null && count == 1L) {
-                    redisTemplate.expire(dailyKey, Duration.ofHours(25));
-                }
+                Long count = redisTemplate.execute(INCREMENT_DAILY_SCRIPT,
+                        Collections.singletonList(dailyKey), String.valueOf(DAILY_EXPIRE_SECONDS));
                 if (count != null && count > maxPerDay) {
                     throw exception(ErrorCodeConstants.SMS_CODE_EXCEED_SEND_MAXIMUM_QUANTITY_PER_DAY);
                 }
@@ -125,23 +139,48 @@ public class SmsCodeServiceImpl implements SmsCodeService {
             }
         }
 
-        // 无 Redis 降级路径（用于本地单测与无 Redis 单机场景）
-        long now = System.currentTimeMillis();
-        Long cooldownUntil = localCooldowns.get(mobileHash);
-        if (cooldownUntil != null && now < cooldownUntil) {
-            throw exception(ErrorCodeConstants.SMS_CODE_SEND_TOO_FAST);
+        // 无 Redis 降级路径（用于本地单测与无 Redis 单机场景），加锁并定期清理过期项防止内存无界增长。
+        synchronized (localFallbackLock) {
+            long now = System.currentTimeMillis();
+            String todayPrefix = LocalDate.now().format(DAY_FORMATTER) + ":";
+            pruneLocalFallbackIfNeeded(now, todayPrefix);
+            Long cooldownUntil = localCooldowns.get(mobileHash);
+            if (cooldownUntil != null && now < cooldownUntil) {
+                throw exception(ErrorCodeConstants.SMS_CODE_SEND_TOO_FAST);
+            }
+            String dailyKey = todayPrefix + mobileHash;
+            int todayCount = localDailyCounts.getOrDefault(dailyKey, 0);
+            if (todayCount >= maxPerDay) {
+                throw exception(ErrorCodeConstants.SMS_CODE_EXCEED_SEND_MAXIMUM_QUANTITY_PER_DAY);
+            }
+            localDailyCounts.put(dailyKey, todayCount + 1);
+            if (sendFrequency != null && !sendFrequency.isNegative()) {
+                localCooldowns.put(mobileHash, now + sendFrequency.toMillis());
+            }
+            localStore.put(valueKey(scene, mobileHash), new LocalCodeEntry(code, now + expireTimes.toMillis(), false));
+            return code;
         }
-        String dailyKey = LocalDate.now().format(DAY_FORMATTER) + ":" + mobileHash;
-        int todayCount = localDailyCounts.getOrDefault(dailyKey, 0);
-        if (todayCount >= maxPerDay) {
-            throw exception(ErrorCodeConstants.SMS_CODE_EXCEED_SEND_MAXIMUM_QUANTITY_PER_DAY);
+    }
+
+    private void pruneLocalFallbackIfNeeded(long now, String todayPrefix) {
+        if (localStore.size() >= MAX_LOCAL_ENTRIES) {
+            localStore.entrySet().removeIf(entry -> now > entry.getValue().expireAtMillis());
+            if (localStore.size() >= MAX_LOCAL_ENTRIES) {
+                localStore.clear();
+            }
         }
-        localDailyCounts.put(dailyKey, todayCount + 1);
-        if (sendFrequency != null && !sendFrequency.isNegative()) {
-            localCooldowns.put(mobileHash, now + sendFrequency.toMillis());
+        if (localCooldowns.size() >= MAX_LOCAL_ENTRIES) {
+            localCooldowns.entrySet().removeIf(entry -> now >= entry.getValue());
+            if (localCooldowns.size() >= MAX_LOCAL_ENTRIES) {
+                localCooldowns.clear();
+            }
         }
-        localStore.put(valueKey(scene, mobileHash), new LocalCodeEntry(code, now + expireTimes.toMillis(), false));
-        return code;
+        if (localDailyCounts.size() >= MAX_LOCAL_ENTRIES) {
+            localDailyCounts.entrySet().removeIf(entry -> !entry.getKey().startsWith(todayPrefix));
+            if (localDailyCounts.size() >= MAX_LOCAL_ENTRIES) {
+                localDailyCounts.clear();
+            }
+        }
     }
 
     @Override
@@ -187,8 +226,11 @@ public class SmsCodeServiceImpl implements SmsCodeService {
             if (StrUtil.isEmpty(stored)) {
                 throw exception(ErrorCodeConstants.SMS_CODE_NOT_FOUND);
             }
-            if (USED_MARKER.equals(stored)) {
-                throw exception(ErrorCodeConstants.SMS_CODE_USED);
+            if (stored.startsWith(USED_PREFIX)) {
+                if (constantTimeEquals(stored.substring(USED_PREFIX.length()), reqDTO.getCode())) {
+                    throw exception(ErrorCodeConstants.SMS_CODE_USED);
+                }
+                throw exception(ErrorCodeConstants.SMS_CODE_NOT_FOUND);
             }
             if (!constantTimeEquals(stored, reqDTO.getCode())) {
                 throw exception(ErrorCodeConstants.SMS_CODE_NOT_FOUND);

@@ -195,7 +195,7 @@ async function submitForm() {
       clientId: form.clientId.trim(),
       secret: form.secret.trim() || undefined,
       name: form.name.trim(),
-      description: form.description.trim() || undefined,
+      description: form.id ? form.description.trim() : form.description.trim() || undefined,
       status: form.status,
       accessTokenValiditySeconds: form.accessTokenValiditySeconds,
       refreshTokenValiditySeconds: form.refreshTokenValiditySeconds,
@@ -391,6 +391,8 @@ onMounted(() => {
         <el-form-item label="客户端密钥" prop="secret">
           <el-input
             v-model="form.secret"
+            type="password"
+            show-password
             :maxlength="FIELD_LIMITS.OAUTH_SECRET"
             :placeholder="form.id ? '留空表示保持原密钥不变' : '请输入客户端密钥'"
           />

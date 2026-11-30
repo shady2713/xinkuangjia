@@ -87,6 +87,9 @@ public class UserProfileController {
     @PreAuthorize("isAuthenticated()")
     @Operation(summary = "修改用户个人信息")
     public CommonResult<Boolean> updateUserProfile(@Valid @RequestBody UserProfileUpdateReqVO reqVO) {
+        if (cn.hutool.core.util.StrUtil.isNotBlank(reqVO.getCurrentPassword())) {
+            reqVO.setCurrentPassword(sm2PasswordTransportService.decryptPassword(reqVO.getCurrentPassword()));
+        }
         userService.updateUserProfile(getLoginUserId(), reqVO);
         return success(true);
     }

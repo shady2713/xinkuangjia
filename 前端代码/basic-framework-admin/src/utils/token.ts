@@ -233,6 +233,23 @@ export function isPasswordChangeRequired(): boolean {
   return session.value.passwordChangeRequired;
 }
 
+/** Synchronizes the forced-password-change flag for the bound login session without rotating tokens. */
+export function setPasswordChangeRequired(
+  required: boolean,
+  expectedSessionId?: string | null,
+): boolean {
+  const currentId = getSessionId();
+  if (!currentId) return false;
+  if (expectedSessionId !== undefined && currentId !== expectedSessionId) return false;
+  const current = session.value;
+  if (current.passwordChangeRequired === required) return true;
+  persistSession({
+    ...current,
+    passwordChangeRequired: required,
+  });
+  return true;
+}
+
 /** Logout: legacy keys go first so other tabs never re-read stale values. */
 export function clearTokens(expectedSessionId?: string | null): boolean {
   if (expectedSessionId !== undefined && getSessionId() !== expectedSessionId) return false;

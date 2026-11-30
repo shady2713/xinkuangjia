@@ -77,6 +77,12 @@ public class OAuth2OpenController {
         if (StrUtil.isBlank(clientId) || StrUtil.isBlank(clientSecret)) {
             throw exception0(BAD_REQUEST.getCode(), "客户端编号和密钥不能为空");
         }
+        if (clientId.length() > 255) {
+            throw exception0(BAD_REQUEST.getCode(), "客户端编号长度不能超过 255 个字符");
+        }
+        if (clientSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+            throw exception0(BAD_REQUEST.getCode(), "客户端密钥长度不能超过 72 字节");
+        }
 
         List<String> scopes = splitScope(scope);
         // 先校验密钥、授权方式和 scope，再创建令牌，避免无权限客户端拿到 token。

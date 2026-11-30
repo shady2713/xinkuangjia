@@ -52,4 +52,14 @@ public class PermissionApiImpl implements PermissionCommonApi {
         return permissionService.getDeptDataPermission(userId);
     }
 
+    @Override
+    public String getAdminPlatformType(Long userId) {
+        return permissionService.getAdminPlatformType(userId);
+    }
+
+    @Override
+    public boolean canManageCreatorResource(Long operatorId, String creator) {
+        return permissionService.canManageCreatorResource(operatorId, creator);
+    }
+
 }

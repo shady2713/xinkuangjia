@@ -5,6 +5,7 @@ import com.basicframework.framework.operatelog.core.aop.OperateLogAspect;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.scheduling.annotation.EnableAsync;
 
 /**
  * 原生 Spring AOP 操作审计日志自动配置类。
@@ -12,6 +13,7 @@ import org.springframework.context.annotation.Bean;
  * @author shady
  */
 @AutoConfiguration
+@EnableAsync
 public class BasicFrameworkOperateLogConfiguration {
 
     /**

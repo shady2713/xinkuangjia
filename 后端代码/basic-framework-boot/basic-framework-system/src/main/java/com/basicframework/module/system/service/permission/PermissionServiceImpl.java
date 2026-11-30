@@ -251,6 +251,75 @@ public class PermissionServiceImpl implements PermissionService {
         return CollUtil.containsAny(userRoles, Sets.newHashSet(roles));
     }
 
+    @Override
+    public String getAdminPlatformType(Long userId) {
+        if (userId == null) {
+            return null;
+        }
+        AdminUserDO user = DataPermissionUtils.executeIgnore(() -> userService.getUser(userId));
+        if (user == null) {
+            return null;
+        }
+        return AdminPlatformTypeEnum.defaultType(user.getUserType());
+    }
+
+    @Override
+    public boolean canManageCreatorResource(Long operatorId, String creator) {
+        if (operatorId == null) {
+            return false;
+        }
+        String trimmedCreator = cn.hutool.core.util.StrUtil.trim(creator);
+        if (cn.hutool.core.util.StrUtil.isNotBlank(trimmedCreator)
+                && Objects.equals(String.valueOf(operatorId), trimmedCreator)) {
+            return true;
+        }
+        String operatorPlatform = getAdminPlatformType(operatorId);
+        if (operatorPlatform == null) {
+            return false;
+        }
+        DeptDataPermissionRespDTO operatorPerm = getDeptDataPermission(operatorId);
+        boolean operatorIsSuperAll = AdminPlatformTypeEnum.SUPER_ADMIN.getType().equals(operatorPlatform)
+                && operatorPerm != null && Boolean.TRUE.equals(operatorPerm.getAll());
+        if (cn.hutool.core.util.StrUtil.isBlank(trimmedCreator)) {
+            return operatorIsSuperAll;
+        }
+        long creatorId;
+        try {
+            creatorId = Long.parseLong(trimmedCreator);
+        } catch (NumberFormatException ex) {
+            return operatorIsSuperAll;
+        }
+        if (creatorId <= 0) {
+            return operatorIsSuperAll;
+        }
+        AdminUserDO creatorUser = DataPermissionUtils.executeIgnore(() -> userService.getUser(creatorId));
+        if (creatorUser == null) {
+            return operatorIsSuperAll;
+        }
+        if (!AdminPlatformTypeEnum.isSame(creatorUser.getUserType(), operatorPlatform)) {
+            return false;
+        }
+        Set<Long> operatorRoleIds = getSamePlatformEnableRoleIds(operatorId, operatorPlatform);
+        boolean operatorIsSuperAdmin = roleService.hasAnySuperAdmin(operatorRoleIds);
+        if (!operatorIsSuperAdmin) {
+            Set<Long> creatorRoleIds = getSamePlatformEnableRoleIds(creatorId, operatorPlatform);
+            if (roleService.hasAnySuperAdmin(creatorRoleIds)) {
+                return false;
+            }
+        }
+        if (operatorPerm == null) {
+            return false;
+        }
+        if (Boolean.TRUE.equals(operatorPerm.getAll())) {
+            return true;
+        }
+        if (creatorUser.getDeptId() != null && operatorPerm.getDeptIds() != null
+                && operatorPerm.getDeptIds().contains(creatorUser.getDeptId())) {
+            return true;
+        }
+        return Boolean.TRUE.equals(operatorPerm.getSelf()) && Objects.equals(operatorId, creatorId);
+    }
+
     // ========== 角色-菜单的相关方法  ==========
 
     /**
@@ -457,15 +526,65 @@ public class PermissionServiceImpl implements PermissionService {
      * @param dataScopeDeptIds dataScopeDeptIds 编号集合
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void assignRoleDataScope(Long roleId, Integer dataScope, Set<Long> dataScopeDeptIds) {
-        validateRolePlatform(roleId);
+        RoleDO role = validateRolePlatform(roleId);
         Set<Long> holderUserIds = convertSet(
                 userRoleMapper.selectListByRoleIds(Collections.singleton(roleId)), UserRoleDO::getUserId);
         List<AdminUserDO> holderUsers = CollUtil.isEmpty(holderUserIds)
                 ? Collections.emptyList()
                 : DataPermissionUtils.executeIgnore(() -> userService.getUserList(holderUserIds));
+        // 先校验操作者对目标数据范围的授权能力，再校验操作者能否支配该角色既有数据范围与菜单（防纵向降权破坏）。
         validateOperatorDataScopeAuthority(dataScope, dataScopeDeptIds, holderUsers, true);
-        roleService.updateRoleDataScope(roleId, dataScope, dataScopeDeptIds);
+        validateOperatorDominatesExistingRole(role, holderUsers);
+        Set<Long> normalizedDeptIds = validateAndNormalizeDataScopeDeptIds(role, dataScope, dataScopeDeptIds);
+        roleService.updateRoleDataScope(roleId, dataScope, normalizedDeptIds);
+    }
+
+    /**
+     * 对所有操作者（含超管及全部数据范围管理员）校验自定义数据范围的部门集合：
+     * DEPT_CUSTOM 必须非空、全部存在、启用且归属同平台；其余范围统一清空部门集合。
+     */
+    private Set<Long> validateAndNormalizeDataScopeDeptIds(RoleDO role, Integer dataScope, Set<Long> dataScopeDeptIds) {
+        if (!Objects.equals(dataScope, DataScopeEnum.DEPT_CUSTOM.getScope())) {
+            return Collections.emptySet();
+        }
+        if (CollUtil.isEmpty(dataScopeDeptIds)) {
+            throw exception(ErrorCodeConstants.DEPT_NOT_FOUND);
+        }
+        deptService.validateDeptList(dataScopeDeptIds);
+        String targetRoleType = AdminPlatformTypeEnum.defaultType(role.getRoleType());
+        for (var dept : deptService.getDeptList(dataScopeDeptIds)) {
+            if (!AdminPlatformTypeEnum.isSame(dept.getRoleType(), targetRoleType)) {
+                throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+            }
+        }
+        return dataScopeDeptIds;
+    }
+
+    /**
+     * 校验非超管操作者对目标角色既有的菜单与数据范围具备完全支配能力，防止低权限管理员通过改范围或清空菜单破坏高权限角色。
+     */
+    private void validateOperatorDominatesExistingRole(RoleDO role, List<AdminUserDO> holderUsers) {
+        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
+        if (operatorId == null) {
+            throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        String loginUserType = userService.getLoginUserTypeOrDefault();
+        Set<Long> operatorRoleIds = getSamePlatformEnableRoleIds(operatorId, loginUserType);
+        if (roleService.hasAnySuperAdmin(operatorRoleIds)) {
+            return;
+        }
+        if (role.getDataScope() != null) {
+            validateOperatorDataScopeAuthority(role.getDataScope(), role.getDataScopeDeptIds(), holderUsers, false);
+        }
+        Set<Long> existingMenus = convertSet(roleMenuMapper.selectListByRoleId(role.getId()), RoleMenuDO::getMenuId);
+        if (CollUtil.isNotEmpty(existingMenus)) {
+            Set<Long> operatorMenuIds = getRoleMenuListByRoleId(operatorRoleIds);
+            if (!operatorMenuIds.containsAll(existingMenus)) {
+                throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+            }
+        }
     }
 
     /**
@@ -679,7 +798,7 @@ public class PermissionServiceImpl implements PermissionService {
     }
 
     /**
-     * 校验角色存在、非系统内置角色、同平台归属，且非超管操作员不得越权分配自身未持有的菜单。
+     * 校验角色存在、非系统内置角色、同平台归属，且非超管操作员不得越权分配自身未持有的菜单或破坏高于自身边界的角色。
      */
     private void validateRoleMenuPlatform(Long roleId, Set<Long> menuIds) {
         RoleDO role = validateRolePlatform(roleId);
@@ -701,19 +820,30 @@ public class PermissionServiceImpl implements PermissionService {
         if (operatorId == null) {
             throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
         }
-        if (CollUtil.isNotEmpty(menuIds)) {
-            Set<Long> operatorRoleIds = getSamePlatformEnableRoleIds(operatorId, loginUserType);
-            if (!roleService.hasAnySuperAdmin(operatorRoleIds)) {
-                Set<Long> operatorMenuIds = getRoleMenuListByRoleId(operatorRoleIds);
-                if (!operatorMenuIds.containsAll(menuIds)) {
-                    throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
-                }
+        Set<Long> operatorRoleIds = getSamePlatformEnableRoleIds(operatorId, loginUserType);
+        if (!roleService.hasAnySuperAdmin(operatorRoleIds)) {
+            Set<Long> operatorMenuIds = getRoleMenuListByRoleId(operatorRoleIds);
+            // 既不得授予自身未持有的新菜单，也不得剥夺高权限角色既有的超出自身权限的菜单。
+            if (CollUtil.isNotEmpty(menuIds) && !operatorMenuIds.containsAll(menuIds)) {
+                throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+            }
+            Set<Long> existingRoleMenus = convertSet(roleMenuMapper.selectListByRoleId(roleId), RoleMenuDO::getMenuId);
+            if (CollUtil.isNotEmpty(existingRoleMenus) && !operatorMenuIds.containsAll(existingRoleMenus)) {
+                throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+            }
+            if (role.getDataScope() != null) {
+                Set<Long> holderUserIds = convertSet(
+                        userRoleMapper.selectListByRoleIds(Collections.singleton(roleId)), UserRoleDO::getUserId);
+                List<AdminUserDO> holderUsers = CollUtil.isEmpty(holderUserIds)
+                        ? Collections.emptyList()
+                        : DataPermissionUtils.executeIgnore(() -> userService.getUserList(holderUserIds));
+                validateOperatorDataScopeAuthority(role.getDataScope(), role.getDataScopeDeptIds(), holderUsers, false);
             }
         }
     }
 
     /**
-     * 校验目标用户存在（受调用方数据权限约束）、同平台归属，且非超管不得授予超管角色或超越自身权限边界的角色。
+     * 校验目标用户存在（受调用方数据权限约束）、同平台归属，且非超管不得授予超管角色或超越自身权限边界的角色，也不得剥夺目标用户高于自身的既有角色。
      */
     private void validateUserRolePlatform(Long userId, Set<Long> roleIds) {
         AdminUserDO user = userService.getUser(userId);
@@ -730,17 +860,36 @@ public class PermissionServiceImpl implements PermissionService {
         }
         Set<Long> operatorRoleIds = getSamePlatformEnableRoleIds(operatorId, loginUserType);
         boolean operatorIsSuperAdmin = roleService.hasAnySuperAdmin(operatorRoleIds);
-        // 非超管操作员禁止修改超级管理员的角色集合（包括传入空集合摘除超管角色）。
+        Set<Long> operatorMenuIds = null;
+        // 非超管操作员禁止修改超级管理员的角色集合，也不得剥夺目标用户高于自身权限边界的既有角色。
         if (!operatorIsSuperAdmin) {
             Set<Long> dbRoleIds = convertSet(userRoleMapper.selectListByUserId(userId), UserRoleDO::getRoleId);
             if (roleService.hasAnySuperAdmin(dbRoleIds)) {
                 throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
             }
+            if (CollUtil.isNotEmpty(dbRoleIds)) {
+                for (RoleDO existingRole : roleService.getRoleList(dbRoleIds)) {
+                    if (!AdminPlatformTypeEnum.isSame(existingRole.getRoleType(), loginUserType)) {
+                        throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+                    }
+                    validateOperatorDataScopeAuthority(existingRole.getDataScope(), existingRole.getDataScopeDeptIds(),
+                            Collections.singletonList(user), false);
+                    Set<Long> existingRoleMenus = convertSet(
+                            roleMenuMapper.selectListByRoleId(existingRole.getId()), RoleMenuDO::getMenuId);
+                    if (CollUtil.isNotEmpty(existingRoleMenus)) {
+                        if (operatorMenuIds == null) {
+                            operatorMenuIds = getRoleMenuListByRoleId(operatorRoleIds);
+                        }
+                        if (!operatorMenuIds.containsAll(existingRoleMenus)) {
+                            throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+                        }
+                    }
+                }
+            }
         }
         if (CollUtil.isNotEmpty(roleIds)) {
             roleService.validateRoleList(roleIds);
         }
-        Set<Long> operatorMenuIds = null;
         for (RoleDO role : roleService.getRoleList(roleIds)) {
             if (!AdminPlatformTypeEnum.isSame(role.getRoleType(), loginUserType)) {
                 throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);

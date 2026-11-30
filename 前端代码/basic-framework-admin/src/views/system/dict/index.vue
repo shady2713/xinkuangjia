@@ -208,7 +208,7 @@ async function submitTypeForm() {
       ...typeForm,
       name: typeForm.name.trim(),
       type: typeForm.type.trim(),
-      remark: typeForm.remark.trim() || undefined,
+      remark: typeForm.id ? typeForm.remark.trim() : typeForm.remark.trim() || undefined,
     };
     if (typeForm.id) {
       await updateDictTypeApi(payload);
@@ -295,7 +295,7 @@ async function submitDataForm() {
       ...dataForm,
       label: dataForm.label.trim(),
       value: dataForm.value.trim(),
-      remark: dataForm.remark.trim() || undefined,
+      remark: dataForm.id ? dataForm.remark.trim() : dataForm.remark.trim() || undefined,
     };
     if (dataForm.id) {
       await updateDictDataApi(payload);

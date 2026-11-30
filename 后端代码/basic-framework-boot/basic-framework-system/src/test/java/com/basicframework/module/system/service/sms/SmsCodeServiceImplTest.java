@@ -97,9 +97,19 @@ class SmsCodeServiceImplTest {
         useReq.setUsedIp("127.0.0.1");
         smsCodeService.useSmsCode(useReq);
 
+        // 重放同一验证码返回已使用，提交错误验证码仍返回未找到而不泄露状态
         assertThatThrownBy(() -> smsCodeService.useSmsCode(useReq))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(SMS_CODE_USED.getCode()));
+
+        SmsCodeUseReqDTO wrongAfterUse = new SmsCodeUseReqDTO();
+        wrongAfterUse.setMobile("13800138000");
+        wrongAfterUse.setScene(SmsSceneEnum.ADMIN_MEMBER_LOGIN.getScene());
+        wrongAfterUse.setCode("000000".equals(code) ? "999999" : "000000");
+        wrongAfterUse.setUsedIp("127.0.0.1");
+        assertThatThrownBy(() -> smsCodeService.useSmsCode(wrongAfterUse))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SMS_CODE_NOT_FOUND.getCode()));
     }
 
     @Test
@@ -128,13 +138,17 @@ class SmsCodeServiceImplTest {
         sendReq.setScene(SmsSceneEnum.ADMIN_MEMBER_LOGIN.getScene());
         sendReq.setCreateIp("127.0.0.1");
 
-        when(valueOps.increment(anyString())).thenReturn(3L);
+        when(redisTemplate.execute(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(3L);
         assertThatThrownBy(() -> smsCodeService.sendSmsCode(sendReq))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(SMS_CODE_EXCEED_SEND_MAXIMUM_QUANTITY_PER_DAY.getCode()));
         verify(redisTemplate, never()).delete(anyString());
 
-        when(valueOps.increment(anyString())).thenThrow(new IllegalStateException("redis error"));
+        when(redisTemplate.execute(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.any()))
+                .thenThrow(new IllegalStateException("redis error"));
         assertThatThrownBy(() -> smsCodeService.sendSmsCode(sendReq))
                 .isInstanceOf(IllegalStateException.class);
         verify(redisTemplate).delete(anyString());

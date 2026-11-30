@@ -51,9 +51,16 @@ public class SecurityFrameworkUtils {
         if (!StringUtils.hasText(token)) {
             return null;
         }
-        // 2. 去除 Token 中带的 Bearer
-        int index = token.indexOf(AUTHORIZATION_BEARER + " ");
-        return index >= 0 ? token.substring(index + 7).trim() : token;
+        // 2. 去除 Token 中带的 Bearer；忽略 Basic 等非 Bearer 认证方案，避免把客户端凭据当作访问令牌查库。
+        String trimmed = token.trim();
+        if (StrUtil.startWithIgnoreCase(trimmed, AUTHORIZATION_BEARER + " ")) {
+            String bearerValue = trimmed.substring(AUTHORIZATION_BEARER.length() + 1).trim();
+            return StringUtils.hasText(bearerValue) ? bearerValue : null;
+        }
+        if (trimmed.indexOf(' ') >= 0) {
+            return null;
+        }
+        return trimmed;
     }
 
     /**

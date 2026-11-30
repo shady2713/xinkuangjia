@@ -52,6 +52,12 @@ public class WebProperties {
             "http://" + InetAddress.getLoopbackAddress().getHostAddress() + ":5175");
 
     /**
+     * 可信反向代理 IP 或 CIDR 列表（用于安全解析 {@code X-Forwarded-For} / {@code X-Real-IP}）。
+     * 为空时兼容环回与私网代理默认策略；生产内网部署建议显式收窄为反代网关精确 IP 或容器网段，防止内网终端伪造 XFF。
+     */
+    private List<String> trustedProxies = List.of();
+
+    /**
      * API 路径映射配置
      * @author shady
      */

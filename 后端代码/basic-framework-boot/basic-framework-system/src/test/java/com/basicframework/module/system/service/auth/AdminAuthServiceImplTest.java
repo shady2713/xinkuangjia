@@ -187,70 +187,67 @@ class AdminAuthServiceImplTest {
     /** 验证账号处于锁定期时不查询账号和校验密码，只记录锁定日志。 */
     @Test
     void authenticateRejectsLockedAccountBeforeUserLookup() {
+        String platform = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
         doThrow(com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception(
                 AUTH_LOGIN_ACCOUNT_LOCKED, 30L))
-                .when(loginFailureLockService).assertNotLocked("locked-user");
+                .when(loginFailureLockService).assertNotLocked(platform, "locked-user");
 
-        assertThatThrownBy(() -> authService.authenticate("locked-user", "Any#Pass1",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+        assertThatThrownBy(() -> authService.authenticate("locked-user", "Any#Pass1", platform))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(AUTH_LOGIN_ACCOUNT_LOCKED.getCode()));
         verify(userService, never()).getUserByUsernameAndType(any(), any());
-        verify(loginFailureLockService, never()).recordFailure(any());
+        verify(loginFailureLockService, never()).recordFailure(any(), any());
     }
 
-    /** 验证账号不存在时仍按账号记录失败次数，避免锁定行为泄露账号存在性。 */
+    /** 验证账号不存在时仍按平台+账号记录失败次数，避免锁定行为泄露账号存在性。 */
     @Test
     void authenticateRecordsFailureForUnknownUser() {
-        when(userService.getUserByUsernameAndType("ghost", AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
-                .thenReturn(null);
+        String platform = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
+        when(userService.getUserByUsernameAndType("ghost", platform)).thenReturn(null);
 
-        assertThatThrownBy(() -> authService.authenticate("ghost", "Any#Pass1",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+        assertThatThrownBy(() -> authService.authenticate("ghost", "Any#Pass1", platform))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(AUTH_LOGIN_BAD_CREDENTIALS.getCode()));
-        verify(loginFailureLockService).recordFailure("ghost");
-        verify(loginFailureLockService, never()).clearFailures(any());
+        verify(loginFailureLockService).recordFailure(platform, "ghost");
+        verify(loginFailureLockService, never()).clearFailures(any(), any());
     }
 
-    /** 验证错误密码记录失败次数并返回通用凭据错误。 */
+    /** 验证错误密码按平台+账号记录失败次数并返回通用凭据错误。 */
     @Test
     void authenticateRecordsFailureForWrongPassword() {
-        AdminUserDO user = buildUser("wrong-password-user", AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        String platform = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
+        AdminUserDO user = buildUser("wrong-password-user", platform);
         user.setStatus(CommonStatusEnum.ENABLE.getStatus());
         user.setPassword("$2a$04$stored");
-        when(userService.getUserByUsernameAndType("wrong-password-user",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType())).thenReturn(user);
+        when(userService.getUserByUsernameAndType("wrong-password-user", platform)).thenReturn(user);
         when(userService.isPasswordMatch("Wrong#Pass1", "$2a$04$stored")).thenReturn(false);
         when(userService.isPasswordMatchLegacy("Wrong#Pass1", "$2a$04$stored")).thenReturn(false);
 
-        assertThatThrownBy(() -> authService.authenticate("wrong-password-user", "Wrong#Pass1",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+        assertThatThrownBy(() -> authService.authenticate("wrong-password-user", "Wrong#Pass1", platform))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(AUTH_LOGIN_BAD_CREDENTIALS.getCode()));
-        verify(loginFailureLockService).recordFailure("wrong-password-user");
-        verify(loginFailureLockService, never()).clearFailures(any());
+        verify(loginFailureLockService).recordFailure(platform, "wrong-password-user");
+        verify(loginFailureLockService, never()).clearFailures(any(), any());
     }
 
-    /** 验证历史 bcrypt(md5(明文)) 校验通过后立即升级哈希并清除失败计数。 */
+    /** 验证历史 bcrypt(md5(明文)) 校验通过后立即升级哈希并按平台清除失败计数。 */
     @Test
     void authenticateUpgradesLegacyPasswordHash() {
-        AdminUserDO user = buildUser("legacy-user", AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        String platform = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
+        AdminUserDO user = buildUser("legacy-user", platform);
         user.setStatus(CommonStatusEnum.ENABLE.getStatus());
         user.setPassword("$2a$04$legacy");
-        when(userService.getUserByUsernameAndType("legacy-user",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType())).thenReturn(user);
+        when(userService.getUserByUsernameAndType("legacy-user", platform)).thenReturn(user);
         when(userService.isPasswordMatch("Legacy#Pass1", "$2a$04$legacy")).thenReturn(false);
         when(userService.isPasswordMatchLegacy("Legacy#Pass1", "$2a$04$legacy")).thenReturn(true);
         when(userService.updatePasswordHash(user.getId(), "$2a$04$legacy", "Legacy#Pass1")).thenReturn(true);
 
-        AdminUserDO result = authService.authenticate("legacy-user", "Legacy#Pass1",
-                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        AdminUserDO result = authService.authenticate("legacy-user", "Legacy#Pass1", platform);
 
         assertThat(result).isSameAs(user);
         verify(userService).updatePasswordHash(user.getId(), "$2a$04$legacy", "Legacy#Pass1");
         verify(userService, never()).getUser(any());
-        verify(loginFailureLockService).clearFailures("legacy-user");
+        verify(loginFailureLockService).clearFailures(platform, "legacy-user");
     }
 
 
@@ -280,13 +277,13 @@ class AdminAuthServiceImplTest {
         verify(userService).updateUserLogin(eq(user.getId()), isNull());
     }
 
-    /** 验证发送短信验证码在验证码开启时必须通过图形验证码校验。 */
+    /** 验证发送短信验证码在验证码开启时必须通过图形验证码校验，且不透出底层异常细节。 */
     @Test
-    void sendSmsCodeRejectsInvalidCaptcha() {
+    void sendSmsCodeRejectsInvalidCaptchaAndSanitizesError() {
         authService.setCaptchaEnable(true);
         ResponseModel failed = new ResponseModel();
         failed.setRepCode("6111");
-        failed.setRepMsg("验证码错误");
+        failed.setRepMsg("java.lang.IllegalArgumentException: secret-internal-detail");
         when(captchaService.verification(any())).thenReturn(failed);
         AuthSmsSendReqVO reqVO = AuthSmsSendReqVO.builder()
                 .mobile(MOBILE)
@@ -295,9 +292,26 @@ class AdminAuthServiceImplTest {
         reqVO.setCaptchaVerification("invalid-token");
 
         assertThatThrownBy(() -> authService.sendSmsCode(reqVO))
-                .isInstanceOfSatisfying(ServiceException.class,
-                        ex -> assertThat(ex.getCode()).isEqualTo(AUTH_LOGIN_CAPTCHA_CODE_ERROR.getCode()));
+                .isInstanceOfSatisfying(ServiceException.class, ex -> {
+                    assertThat(ex.getCode()).isEqualTo(AUTH_LOGIN_CAPTCHA_CODE_ERROR.getCode());
+                    assertThat(ex.getMessage()).doesNotContain("secret-internal-detail");
+                });
         verifyNoInteractions(smsCodeService);
+    }
+
+    /** 验证匿名发送短信接口拒绝非白名单场景，防止未认证调用其他业务短信模板。 */
+    @Test
+    void sendSmsCodeRejectsNonAnonymousScene() {
+        authService.setCaptchaEnable(false);
+        AuthSmsSendReqVO reqVO = AuthSmsSendReqVO.builder()
+                .mobile(MOBILE)
+                .scene(SmsSceneEnum.MEMBER_UPDATE_MOBILE.getScene())
+                .build();
+
+        assertThatThrownBy(() -> authService.sendSmsCode(reqVO))
+                .isInstanceOf(ServiceException.class);
+        verifyNoInteractions(smsCodeService);
+        verifyNoInteractions(userService);
     }
 
     /** 验证发送短信验证码对未注册或超级管理员手机号静默返回，不向外暴露手机号存在性或消耗短信通道。 */
@@ -353,6 +367,14 @@ class AdminAuthServiceImplTest {
 
         verify(smsLoginFailureLockService).clearFailures(eq(MOBILE), isNull());
         verify(userService).updateUserPassword(user.getId(), "NewStrong#Pass1");
+    }
+
+    /** 验证密文解码失败等外层失败事件可记录到短信尝试限流。 */
+    @Test
+    void recordSmsAttemptFailureDelegatesToSmsLock() {
+        authService.recordSmsAttemptFailure(MOBILE);
+
+        verify(smsLoginFailureLockService).recordFailure(eq(MOBILE), isNull());
     }
 
     /**

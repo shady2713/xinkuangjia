@@ -1269,6 +1269,8 @@ export namespace OpenApiSchemas {
   export interface UserProfileUpdateReqVO {
     /** 用户头像 */
     avatar?: string;
+    /** 当前密码（SM2 密文，修改绑定手机号时必填） */
+    currentPassword?: string;
     /** 用户邮箱 */
     email?: string;
     /** 手机号 */

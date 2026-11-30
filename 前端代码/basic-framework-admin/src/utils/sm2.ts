@@ -6,8 +6,18 @@ import { sm2 } from 'sm-crypto';
 import { getSm2PublicKey } from '@/api/auth';
 
 const SM2_CIPHER_MODE_C1C3C2 = 1 as const;
+/** 公钥缓存有效期（10 分钟），兼容后端密钥轮换而无需强制刷新页面。 */
+const PUBLIC_KEY_TTL_MS = 10 * 60 * 1000;
+export const SM2_KEY_INVALID_EVENT = 'bf:sm2-key-invalid';
 
 let publicKeyPromise: Promise<string> | undefined;
+let publicKeyExpiresAt = 0;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(SM2_KEY_INVALID_EVENT, () => {
+    resetSm2PublicKeyCache();
+  });
+}
 
 /**
  * 规范化服务端返回的未压缩十六进制 SM2 公钥。
@@ -73,19 +83,22 @@ async function resolvePublicKey(): Promise<string> {
   if (result.cipherMode !== SM2_CIPHER_MODE_C1C3C2) {
     throw new Error('服务端 SM2 密文模式不受支持');
   }
+  publicKeyExpiresAt = Date.now() + PUBLIC_KEY_TTL_MS;
   return normalizePublicKey(result.publicKey);
 }
 
 /**
- * 拉取（或复用缓存）公钥并加密密码。
+ * 拉取（或复用有效期内缓存）公钥并加密密码。
  */
 export async function encryptPassword(plain: string): Promise<string> {
-  publicKeyPromise ??= resolvePublicKey();
+  if (!publicKeyPromise || Date.now() >= publicKeyExpiresAt) {
+    publicKeyPromise = resolvePublicKey();
+  }
   let publicKey: string;
   try {
     publicKey = await publicKeyPromise;
   } catch (error) {
-    publicKeyPromise = undefined;
+    resetSm2PublicKeyCache();
     throw error;
   }
   return encryptPasswordWithPublicKey(plain, publicKey);
@@ -96,4 +109,5 @@ export async function encryptPassword(plain: string): Promise<string> {
  */
 export function resetSm2PublicKeyCache(): void {
   publicKeyPromise = undefined;
+  publicKeyExpiresAt = 0;
 }

@@ -45,13 +45,20 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.Objects;
+import java.util.Set;
 
+import static com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST;
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
+import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0;
 import static com.basicframework.framework.common.util.servlet.ServletUtils.getClientIP;
 
 /**
@@ -65,6 +72,15 @@ public class AdminAuthServiceImpl implements AdminAuthService {
 
     /** 避免同一请求内前置检查与正式登录重复消费一次性图形验证码的请求属性名。 */
     private static final String CAPTCHA_VERIFIED_ATTR = AdminAuthServiceImpl.class.getName() + ".CAPTCHA_VERIFIED";
+
+    /** 对外统一返回的图形验证码错误提示，避免透传底层缓存或框架异常原文。 */
+    private static final String SAFE_CAPTCHA_ERROR_MESSAGE = "验证码错误或已过期，请重试";
+
+    /** 允许通过匿名短信发送接口触发的验证码场景白名单。 */
+    private static final Set<Integer> ALLOWED_ANONYMOUS_SMS_SCENES = Set.of(
+            SmsSceneEnum.ADMIN_MEMBER_LOGIN.getScene(),
+            SmsSceneEnum.ADMIN_MEMBER_RESET_PASSWORD.getScene()
+    );
 
     @Resource
     private AdminUserService userService;
@@ -85,8 +101,26 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     /** 匿名短信发送防枚举冷却键前缀，确保未注册与已注册手机号返回一致的频控响应。 */
     private static final String AUTH_SMS_SEND_COOLDOWN_PREFIX = "sms:auth:send:cooldown:";
 
+    /** 匿名短信发送防枚举日配额键前缀。 */
+    private static final String AUTH_SMS_SEND_DAILY_PREFIX = "sms:auth:send:daily:";
+
     /** 匿名短信发送默认冷却窗口，与验证码默认发送间隔保持一致。 */
     private static final Duration DEFAULT_AUTH_SMS_COOLDOWN = Duration.ofMinutes(1);
+
+    /** 匿名短信发送默认每日上限，与 SmsCodeProperties 默认值保持一致。 */
+    private static final int DEFAULT_AUTH_SMS_MAX_PER_DAY = 10;
+
+    private static final long AUTH_SMS_DAILY_EXPIRE_SECONDS = Duration.ofHours(25).toSeconds();
+    private static final DateTimeFormatter DAY_FORMATTER = DateTimeFormatter.BASIC_ISO_DATE;
+
+    /** 原子递增匿名短信日配额并设置 TTL 的 Lua 脚本。 */
+    private static final DefaultRedisScript<Long> INCREMENT_AUTH_SMS_DAILY_SCRIPT = new DefaultRedisScript<>(
+            "local count = redis.call('INCR', KEYS[1])\n"
+                    + "if count == 1 or redis.call('TTL', KEYS[1]) < 0 then\n"
+                    + "  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))\n"
+                    + "end\n"
+                    + "return count",
+            Long.class);
 
     @Resource
     private SecurityAuditService securityAuditService;
@@ -101,15 +135,27 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     private Boolean captchaEnable = true;
 
     /**
-     * 在执行 SM2 私钥解密与防重放存储前校验图形验证码和账号锁定状态。
+     * 在执行 SM2 私钥解密与防重放存储前校验业务平台图形验证码和账号锁定状态。
      *
      * @param reqVO 登录请求
      */
     @Override
     public void precheckLogin(AuthLoginReqVO reqVO) {
+        precheckLogin(reqVO, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+    }
+
+    /**
+     * 在执行 SM2 私钥解密与防重放存储前按指定平台校验图形验证码和账号锁定状态。
+     *
+     * @param reqVO 登录请求
+     * @param userType 管理平台类型
+     */
+    @Override
+    public void precheckLogin(AuthLoginReqVO reqVO, String userType) {
+        String platformType = AdminPlatformTypeEnum.defaultType(userType);
         validateCaptcha(reqVO);
         try {
-            loginFailureLockService.assertNotLocked(reqVO.getUsername());
+            loginFailureLockService.assertNotLocked(platformType, reqVO.getUsername());
         } catch (ServiceException ex) {
             createLoginLog(null, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME, LoginResultEnum.USER_LOCKED);
             throw ex;
@@ -137,6 +183,16 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     }
 
     /**
+     * 记录匿名密码重置请求的前置失败次数（如非法密文解密失败），纳入手机号与客户端 IP 锁定计数。
+     *
+     * @param mobile 目标手机号
+     */
+    @Override
+    public void recordSmsAttemptFailure(String mobile) {
+        smsLoginFailureLockService.recordFailure(mobile, getClientIP());
+    }
+
+    /**
      * 校验业务管理平台账号与密码。
      *
      * @param username 账号
@@ -159,15 +215,16 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     @Override
     public AdminUserDO authenticate(String username, String password, String userType) {
         final LoginLogTypeEnum logTypeEnum = LoginLogTypeEnum.LOGIN_USERNAME;
+        String platformType = AdminPlatformTypeEnum.defaultType(userType);
         try {
-            loginFailureLockService.assertNotLocked(username);
+            loginFailureLockService.assertNotLocked(platformType, username);
         } catch (ServiceException ex) {
             createLoginLog(null, username, logTypeEnum, LoginResultEnum.USER_LOCKED);
             throw ex;
         }
-        AdminUserDO user = userService.getUserByUsernameAndType(username, userType);
+        AdminUserDO user = userService.getUserByUsernameAndType(username, platformType);
         if (user == null) {
-            loginFailureLockService.recordFailure(username);
+            loginFailureLockService.recordFailure(platformType, username);
             createLoginLog(null, username, logTypeEnum, LoginResultEnum.BAD_CREDENTIALS);
             throw exception(ErrorCodeConstants.AUTH_LOGIN_BAD_CREDENTIALS);
         }
@@ -185,11 +242,11 @@ public class AdminAuthServiceImpl implements AdminAuthService {
             }
         }
         if (!passwordMatched) {
-            loginFailureLockService.recordFailure(username);
+            loginFailureLockService.recordFailure(platformType, username);
             createLoginLog(user.getId(), username, logTypeEnum, LoginResultEnum.BAD_CREDENTIALS);
             throw exception(ErrorCodeConstants.AUTH_LOGIN_BAD_CREDENTIALS);
         }
-        loginFailureLockService.clearFailures(username);
+        loginFailureLockService.clearFailures(platformType, username);
         if (CommonStatusEnum.isDisable(user.getStatus())) {
             createLoginLog(user.getId(), username, logTypeEnum, LoginResultEnum.USER_DISABLED);
             throw exception(ErrorCodeConstants.AUTH_LOGIN_USER_DISABLED);
@@ -269,14 +326,18 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     @Override
     @DataPermission(enable = false)
     public void sendSmsCode(AuthSmsSendReqVO reqVO) {
+        if (reqVO.getScene() == null || !ALLOWED_ANONYMOUS_SMS_SCENES.contains(reqVO.getScene())) {
+            throw exception0(BAD_REQUEST.getCode(), "不支持的短信验证码场景");
+        }
         String clientIp = getClientIP();
         smsLoginFailureLockService.assertNotLocked(reqVO.getMobile(), clientIp);
         ResponseModel response = doValidateCaptcha(reqVO);
         if (!response.isSuccess()) {
-            throw exception(ErrorCodeConstants.AUTH_LOGIN_CAPTCHA_CODE_ERROR, response.getRepMsg());
+            log.warn("[sendSmsCode][图形验证码校验失败: repCode={}]", response.getRepCode());
+            throw exception(ErrorCodeConstants.AUTH_LOGIN_CAPTCHA_CODE_ERROR, SAFE_CAPTCHA_ERROR_MESSAGE);
         }
-        // 在检查账号是否存在之前统一施加冷却频控，防止通过连续两次请求的响应差异枚举手机号或超管归属。
-        enforceAuthSmsSendCooldown(reqVO.getMobile());
+        // 在检查账号是否存在之前统一施加冷却频控与每日上限，防止通过连续请求响应差异枚举手机号或超管归属。
+        enforceAuthSmsSendRateLimit(reqVO.getMobile());
 
         // 匿名短信入口仅服务已启用的业务管理平台账号；不存在、停用或超管账号静默结束，不向调用方暴露手机号状态。
         AdminUserDO user = userService.getUserByMobile(reqVO.getMobile());
@@ -291,26 +352,36 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     }
 
     /**
-     * 对匿名短信发送请求按手机号施加统一冷却窗口，消除未注册账号与已注册账号的频控差异。
+     * 对匿名短信发送请求按手机号施加统一冷却窗口与每日发送配额，消除未注册账号与已注册账号的频控差异。
      *
      * @param mobile 手机号
      */
-    private void enforceAuthSmsSendCooldown(String mobile) {
+    private void enforceAuthSmsSendRateLimit(String mobile) {
         StringRedisTemplate redisTemplate = stringRedisTemplateProvider != null
                 ? stringRedisTemplateProvider.getIfAvailable() : null;
         if (redisTemplate == null) {
             return;
         }
         var properties = smsCodePropertiesProvider != null ? smsCodePropertiesProvider.getIfAvailable() : null;
+        String mobileHash = cn.hutool.crypto.digest.DigestUtil.sha256Hex(mobile);
         Duration cooldown = properties != null && properties.getSendFrequency() != null
                 ? properties.getSendFrequency() : DEFAULT_AUTH_SMS_COOLDOWN;
-        if (cooldown.isZero() || cooldown.isNegative()) {
-            return;
+        if (!cooldown.isZero() && !cooldown.isNegative()) {
+            String cooldownKey = AUTH_SMS_SEND_COOLDOWN_PREFIX + mobileHash;
+            Boolean acquired = redisTemplate.opsForValue().setIfAbsent(cooldownKey, "1", cooldown);
+            if (!Boolean.TRUE.equals(acquired)) {
+                throw exception(ErrorCodeConstants.SMS_CODE_SEND_TOO_FAST);
+            }
         }
-        String key = AUTH_SMS_SEND_COOLDOWN_PREFIX + cn.hutool.crypto.digest.DigestUtil.sha256Hex(mobile);
-        Boolean acquired = redisTemplate.opsForValue().setIfAbsent(key, "1", cooldown);
-        if (!Boolean.TRUE.equals(acquired)) {
-            throw exception(ErrorCodeConstants.SMS_CODE_SEND_TOO_FAST);
+        int maxPerDay = properties != null && properties.getSendMaximumQuantityPerDay() != null
+                ? properties.getSendMaximumQuantityPerDay() : DEFAULT_AUTH_SMS_MAX_PER_DAY;
+        if (maxPerDay > 0) {
+            String dailyKey = AUTH_SMS_SEND_DAILY_PREFIX + LocalDate.now().format(DAY_FORMATTER) + ":" + mobileHash;
+            Long count = redisTemplate.execute(INCREMENT_AUTH_SMS_DAILY_SCRIPT,
+                    Collections.singletonList(dailyKey), String.valueOf(AUTH_SMS_DAILY_EXPIRE_SECONDS));
+            if (count != null && count > maxPerDay) {
+                throw exception(ErrorCodeConstants.SMS_CODE_EXCEED_SEND_MAXIMUM_QUANTITY_PER_DAY);
+            }
         }
     }
 
@@ -377,8 +448,9 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     void validateCaptcha(AuthLoginReqVO reqVO) {
         ResponseModel response = doValidateCaptcha(reqVO);
         if (!response.isSuccess()) {
+            log.warn("[validateCaptcha][图形验证码校验失败: repCode={}]", response.getRepCode());
             createLoginLog(null, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME, LoginResultEnum.CAPTCHA_CODE_ERROR);
-            throw exception(ErrorCodeConstants.AUTH_LOGIN_CAPTCHA_CODE_ERROR, response.getRepMsg());
+            throw exception(ErrorCodeConstants.AUTH_LOGIN_CAPTCHA_CODE_ERROR, SAFE_CAPTCHA_ERROR_MESSAGE);
         }
     }
 

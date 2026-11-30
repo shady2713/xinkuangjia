@@ -28,6 +28,34 @@ public class ServletUtils {
     private static final int MAX_IP_LITERAL_LENGTH = 45;
     /** 转发头中代理标记的未知地址占位文本。 */
     private static final String UNKNOWN_IP = "unknown";
+    /** 显式配置的可信反向代理网段（IP/CIDR）；为空时回退默认私网代理识别以保持无配置场景兼容。 */
+    private static volatile List<CidrRule> configuredTrustedProxies = List.of();
+
+    /**
+     * 配置受信任反向代理 IP 或 CIDR 白名单（如 {@code 127.0.0.1/32,::1/128,172.16.0.0/12}）。
+     * 配置非空时，仅匹配白名单的来源才被视为受信代理，防止内网终端伪造 {@code X-Forwarded-For}。
+     *
+     * @param proxies IP 或 CIDR 字符串集合；为空或仅含空白时恢复默认兼容策略
+     */
+    public static void setTrustedProxies(List<String> proxies) {
+        if (proxies == null || proxies.isEmpty()) {
+            configuredTrustedProxies = List.of();
+            return;
+        }
+        List<CidrRule> parsed = new ArrayList<>();
+        for (String raw : proxies) {
+            if (StrUtil.isBlank(raw)) {
+                continue;
+            }
+            for (String segment : raw.split(",")) {
+                CidrRule rule = CidrRule.parse(segment.trim());
+                if (rule != null) {
+                    parsed.add(rule);
+                }
+            }
+        }
+        configuredTrustedProxies = List.copyOf(parsed);
+    }
 
     /**
      * 返回 JSON 字符串
@@ -378,6 +406,18 @@ public class ServletUtils {
      * @return 属于受信内网代理地址返回 true
      */
     static boolean isTrustedProxyAddress(String ip) {
+        List<CidrRule> rules = configuredTrustedProxies;
+        if (!rules.isEmpty()) {
+            if (!isValidIpLiteral(ip)) {
+                return false;
+            }
+            for (CidrRule rule : rules) {
+                if (rule.matches(ip)) {
+                    return true;
+                }
+            }
+            return false;
+        }
         int[] octets = parseIpv4Octets(ip);
         if (octets != null) {
             int first = octets[0];
@@ -388,6 +428,77 @@ public class ServletUtils {
                     || (first == 192 && second == 168);
         }
         return isTrustedIpv6ProxyAddress(ip);
+    }
+
+    /** 纯内存 IP/CIDR 前缀匹配规则（不触发 DNS 查询）。 */
+    private static final class CidrRule {
+
+        private final byte[] networkBytes;
+        private final int prefixLength;
+
+        private CidrRule(byte[] networkBytes, int prefixLength) {
+            this.networkBytes = networkBytes;
+            this.prefixLength = prefixLength;
+        }
+
+        static CidrRule parse(String raw) {
+            if (StrUtil.isBlank(raw)) {
+                return null;
+            }
+            int slash = raw.indexOf('/');
+            String ipPart = slash >= 0 ? raw.substring(0, slash).trim() : raw.trim();
+            String normalizedIp = normalizeIp(ipPart);
+            if (!isValidIpLiteral(normalizedIp)) {
+                return null;
+            }
+            byte[] bytes = parseIpBytes(normalizedIp);
+            if (bytes == null) {
+                return null;
+            }
+            int maxBits = bytes.length * 8;
+            int prefix = maxBits;
+            if (slash >= 0) {
+                try {
+                    prefix = Integer.parseInt(raw.substring(slash + 1).trim());
+                } catch (NumberFormatException ex) {
+                    return null;
+                }
+                if (prefix < 0 || prefix > maxBits) {
+                    return null;
+                }
+            }
+            return new CidrRule(bytes, prefix);
+        }
+
+        boolean matches(String ip) {
+            byte[] candidate = parseIpBytes(normalizeIp(ip));
+            if (candidate == null || candidate.length != networkBytes.length) {
+                return false;
+            }
+            int fullBytes = prefixLength / 8;
+            for (int i = 0; i < fullBytes; i++) {
+                if (candidate[i] != networkBytes[i]) {
+                    return false;
+                }
+            }
+            int remainingBits = prefixLength % 8;
+            if (remainingBits > 0) {
+                int mask = (0xFF << (8 - remainingBits)) & 0xFF;
+                return (candidate[fullBytes] & mask) == (networkBytes[fullBytes] & mask);
+            }
+            return true;
+        }
+
+        private static byte[] parseIpBytes(String normalizedIp) {
+            if (!isValidIpLiteral(normalizedIp)) {
+                return null;
+            }
+            try {
+                return InetAddress.getByName(normalizedIp).getAddress();
+            } catch (Exception ex) {
+                return null;
+            }
+        }
     }
 
     /**

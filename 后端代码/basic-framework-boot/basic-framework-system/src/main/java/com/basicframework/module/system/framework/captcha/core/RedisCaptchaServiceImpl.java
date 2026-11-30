@@ -3,7 +3,9 @@ package com.basicframework.module.system.framework.captcha.core;
 import com.anji.captcha.service.CaptchaCacheService;
 import lombok.Setter;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -13,6 +15,17 @@ import java.util.concurrent.TimeUnit;
  */
 @Setter
 public class RedisCaptchaServiceImpl implements CaptchaCacheService {
+
+    /** 频率限制计数键缺少过期时间时的兜底 TTL（秒），防止键永久滞留。 */
+    private static final long DEFAULT_INCREMENT_TTL_SECONDS = 300L;
+
+    private static final DefaultRedisScript<Long> INCREMENT_WITH_TTL_SCRIPT = new DefaultRedisScript<>(
+            "local count = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))\n"
+                    + "if redis.call('TTL', KEYS[1]) < 0 then\n"
+                    + "  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))\n"
+                    + "end\n"
+                    + "return count",
+            Long.class);
 
     private StringRedisTemplate stringRedisTemplate;
 
@@ -46,7 +59,7 @@ public class RedisCaptchaServiceImpl implements CaptchaCacheService {
      */
     @Override
     public boolean exists(String key) {
-        return stringRedisTemplate.hasKey(key);
+        return Boolean.TRUE.equals(stringRedisTemplate.hasKey(key));
     }
 
     /**
@@ -71,15 +84,40 @@ public class RedisCaptchaServiceImpl implements CaptchaCacheService {
     }
 
     /**
-     * 对目标数值执行原子递增。
+     * 原子读取并删除目标键值，消除验证码校验时的并发重放窗口。
+     *
+     * @param key 键名
+     * @return 删除前的值；不存在时返回 {@code null}
+     */
+    public String getAndDelete(String key) {
+        return stringRedisTemplate.opsForValue().getAndDelete(key);
+    }
+
+    /**
+     * 原子声明一次性令牌消费权（SET NX EX），用于串行化同一验证码令牌的并发核验。
+     *
+     * @param key 声明键名
+     * @param expiresInSeconds 键有效期（秒）
+     * @return 首次声明成功返回 true，已被并发占用返回 false
+     */
+    public boolean tryClaimToken(String key, long expiresInSeconds) {
+        return Boolean.TRUE.equals(
+                stringRedisTemplate.opsForValue().setIfAbsent(key, "1", expiresInSeconds, TimeUnit.SECONDS));
+    }
+
+    /**
+     * 对目标数值执行原子递增，并在键缺失 TTL 时补设兜底过期时间。
      *
      * @param key key 参数
      * @param val val 参数
-     * @return 当前查询包装器
+     * @return 递增后的数值
      */
     @Override
     public Long increment(String key, long val) {
-        return stringRedisTemplate.opsForValue().increment(key,val);
+        return stringRedisTemplate.execute(INCREMENT_WITH_TTL_SCRIPT,
+                Collections.singletonList(key),
+                String.valueOf(val),
+                String.valueOf(DEFAULT_INCREMENT_TTL_SECONDS));
     }
 
 }

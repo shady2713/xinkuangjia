@@ -34,4 +34,8 @@ describe('sm2 password transport encryption', () => {
     const second = JSON.parse(buildPasswordPayload('Secret#1')) as { n: string };
     expect(first.n).not.toBe(second.n);
   });
+
+  it('handles bf:sm2-key-invalid event without throwing', () => {
+    expect(() => window.dispatchEvent(new CustomEvent('bf:sm2-key-invalid'))).not.toThrow();
+  });
 });

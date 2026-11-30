@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus';
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 
 import { notifyUnhandledError } from '@/api/request';
 import {
@@ -21,6 +21,7 @@ import {
 import { returnToLoginAfter } from '@/router';
 import { useUserStore } from '@/stores/user';
 import { formatDateTime } from '@/utils/format';
+import { encryptPassword } from '@/utils/sm2';
 import { getSessionId } from '@/utils/token';
 
 const userStore = useUserStore();
@@ -37,7 +38,11 @@ const basicForm = reactive({
   email: '',
   sex: 1,
   avatar: '',
+  currentPassword: '',
 });
+const mobileChanged = computed(
+  () => basicForm.mobile.trim() !== (profile.value?.mobile?.trim() || ''),
+);
 const basicRules: FormRules = {
   nickname: [
     requiredRule('用户昵称'),
@@ -45,6 +50,18 @@ const basicRules: FormRules = {
   ],
   mobile: [mobileRule()],
   email: [emailRule(), maxLenRule('邮箱', FIELD_LIMITS.EMAIL)],
+  currentPassword: [
+    {
+      validator: (_r, v, cb) => {
+        if (mobileChanged.value && !String(v || '').trim()) {
+          cb(new Error('变更绑定手机号必须输入当前密码'));
+        } else {
+          cb();
+        }
+      },
+      trigger: 'blur',
+    },
+  ],
 };
 
 const pwdFormRef = ref<FormInstance>();
@@ -78,6 +95,7 @@ async function loadProfile() {
     basicForm.email = res.email || '';
     basicForm.sex = res.sex ?? 1;
     basicForm.avatar = res.avatar || '';
+    basicForm.currentPassword = '';
   } catch (error) {
     notifyUnhandledError(error);
   } finally {
@@ -90,13 +108,18 @@ async function handleSaveBasic() {
   if (!valid) return;
   savingBasic.value = true;
   try {
+    const encryptedCurrentPassword = mobileChanged.value
+      ? await encryptPassword(basicForm.currentPassword)
+      : undefined;
     await updateUserProfileApi({
       nickname: basicForm.nickname.trim(),
-      mobile: basicForm.mobile.trim() || undefined,
-      email: basicForm.email.trim() || undefined,
+      mobile: basicForm.mobile.trim(),
+      email: basicForm.email.trim(),
       sex: basicForm.sex,
-      avatar: basicForm.avatar || undefined,
+      avatar: basicForm.avatar.trim(),
+      ...(encryptedCurrentPassword ? { currentPassword: encryptedCurrentPassword } : {}),
     });
+    basicForm.currentPassword = '';
     ElMessage.success('个人资料已更新');
     await loadProfile();
     await userStore.refreshUserInfo();
@@ -222,6 +245,15 @@ onMounted(() => {
                   v-model="basicForm.mobile"
                   :maxlength="FIELD_LIMITS.MOBILE"
                   placeholder="请输入 11 位手机号码"
+                />
+              </el-form-item>
+              <el-form-item v-if="mobileChanged" label="当前密码" prop="currentPassword">
+                <el-input
+                  v-model="basicForm.currentPassword"
+                  type="password"
+                  show-password
+                  :maxlength="FIELD_LIMITS.PASSWORD_MAX"
+                  placeholder="变更手机号需验证当前密码"
                 />
               </el-form-item>
               <el-form-item label="用户邮箱" prop="email">

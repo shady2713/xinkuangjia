@@ -48,18 +48,54 @@ public interface BaseMapperX<T> extends BaseMapper<T> {
      * @return 查询结果
      */
     default PageResult<T> selectPage(PageParam pageParam, Collection<SortingField> sortingFields, @Param("ew") Wrapper<T> queryWrapper) {
-        // 特殊：不分页，直接查询全部
+        java.util.Set<String> allowedSortColumns = resolveAllowedSortColumns(queryWrapper);
+        // 特殊：不分页模式也受全局分页上限约束（10,000 条），避免无界全表加载引发 OOM。
         if (PageParam.PAGE_SIZE_NONE.equals(pageParam.getPageSize())) {
-            MyBatisUtils.addOrder(queryWrapper, sortingFields);
-            List<T> list = selectList(queryWrapper);
-            return new PageResult<>(list, (long) list.size());
+            PageParam bounded = new PageParam();
+            bounded.setPageNo(1);
+            bounded.setPageSize(10_000);
+            IPage<T> mpPage = MyBatisUtils.buildPage(bounded, sortingFields, allowedSortColumns);
+            selectPage(mpPage, queryWrapper);
+            return new PageResult<>(mpPage.getRecords(), mpPage.getTotal());
         }
 
         // MyBatis Plus 查询
-        IPage<T> mpPage = MyBatisUtils.buildPage(pageParam, sortingFields);
+        IPage<T> mpPage = MyBatisUtils.buildPage(pageParam, sortingFields, allowedSortColumns);
         selectPage(mpPage, queryWrapper);
         // 转换返回
         return new PageResult<>(mpPage.getRecords(), mpPage.getTotal());
+    }
+
+    /**
+     * 解析当前实体映射的合法数据库列名集合，供排序字段白名单校验使用。
+     */
+    private java.util.Set<String> resolveAllowedSortColumns(Wrapper<T> queryWrapper) {
+        Class<?> entityClass = queryWrapper instanceof com.baomidou.mybatisplus.core.conditions.AbstractWrapper<?, ?, ?> aw
+                ? aw.getEntityClass() : null;
+        if (entityClass == null) {
+            entityClass = org.springframework.core.ResolvableType.forClass(getClass())
+                    .as(BaseMapper.class)
+                    .getGeneric(0)
+                    .resolve();
+        }
+        if (entityClass == null) {
+            return java.util.Collections.emptySet();
+        }
+        com.baomidou.mybatisplus.core.metadata.TableInfo tableInfo =
+                com.baomidou.mybatisplus.core.metadata.TableInfoHelper.getTableInfo(entityClass);
+        if (tableInfo == null) {
+            return java.util.Collections.emptySet();
+        }
+        java.util.Set<String> columns = new java.util.HashSet<>();
+        if (tableInfo.getKeyColumn() != null) {
+            columns.add(tableInfo.getKeyColumn().toLowerCase(java.util.Locale.ROOT));
+        }
+        tableInfo.getFieldList().forEach(field -> {
+            if (field.getColumn() != null) {
+                columns.add(field.getColumn().toLowerCase(java.util.Locale.ROOT));
+            }
+        });
+        return columns;
     }
 
     /**

@@ -20,6 +20,7 @@ import {
   type DashboardSummaryRespVO,
   getDashboardSummaryApi,
 } from '@/api/dashboard';
+import { notifyUnhandledError } from '@/api/request';
 import {
   ActivityListCard,
   BaseChart,
@@ -28,7 +29,6 @@ import {
 } from '@/components/stats';
 import { useUserStore } from '@/stores/user';
 import { formatDateTime } from '@/utils/format';
-import { flattenTree } from '@/utils/tree';
 
 defineOptions({ name: 'DashboardView' });
 
@@ -41,10 +41,43 @@ const summary = ref<DashboardSummaryRespVO | null>(null);
 const userInfo = computed(() => userStore.userInfo);
 const userRoles = computed(() => userStore.roles);
 
-const availablePaths = computed(() => {
-  const flat = flattenTree(userStore.menus as unknown as { id: number | string; path?: string; children?: { id: number | string; path?: string }[] }[]);
-  return new Set(flat.map((m) => String((m as { path?: string }).path || '')));
-});
+function collectMenuPaths(
+  nodes: { path?: string; children?: { path?: string; children?: unknown[] }[] }[],
+  parentPath = '',
+  paths = new Set<string>(),
+): Set<string> {
+  for (const node of nodes) {
+    const raw = (node.path || '').trim();
+    const full = !raw
+      ? parentPath || '/'
+      : raw.startsWith('/')
+        ? raw
+        : `${parentPath.replace(/\/$/, '')}/${raw}`.replace(/\/+/g, '/');
+    if (raw) {
+      paths.add(raw);
+    }
+    if (full) {
+      paths.add(full);
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      collectMenuPaths(
+        node.children as { path?: string; children?: { path?: string; children?: unknown[] }[] }[],
+        full,
+        paths,
+      );
+    }
+  }
+  return paths;
+}
+
+const availablePaths = computed(() =>
+  collectMenuPaths(
+    userStore.menus as unknown as {
+      path?: string;
+      children?: { path?: string; children?: unknown[] }[];
+    }[],
+  ),
+);
 
 const quickLinks = computed(() =>
   [
@@ -54,7 +87,7 @@ const quickLinks = computed(() =>
     { title: '字典管理', path: '/system/dict', key: 'dict' },
     { title: '文件管理', path: '/system/file', key: 'file' },
   ].filter(
-    (link) => availablePaths.value.has(link.key) || availablePaths.value.has(link.path),
+    (link) => availablePaths.value.has(link.path) || availablePaths.value.has(link.key),
   ),
 );
 
@@ -204,6 +237,8 @@ async function loadSummary() {
   loading.value = true;
   try {
     summary.value = await getDashboardSummaryApi();
+  } catch (error) {
+    notifyUnhandledError(error, '加载首页统计失败');
   } finally {
     loading.value = false;
   }

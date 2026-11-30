@@ -41,6 +41,29 @@ public interface DeptMapper extends BaseMapperX<DeptDO> {
     }
 
     /**
+     * 按父部门、名称和所属平台查询部门（业务平台兼容历史空 role_type 记录）。
+     *
+     * @param parentId 父级编号
+     * @param name 名称
+     * @param roleType 所属管理平台类型
+     * @return 查询结果
+     */
+    default DeptDO selectByParentIdAndNameAndRoleType(Long parentId, String name, String roleType) {
+        String normalizedRoleType = com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.defaultType(roleType);
+        LambdaQueryWrapperX<DeptDO> query = new LambdaQueryWrapperX<DeptDO>()
+                .eq(DeptDO::getParentId, parentId)
+                .eq(DeptDO::getName, name);
+        if (com.basicframework.module.system.enums.common.AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedRoleType)) {
+            query.and(w -> w.eq(DeptDO::getRoleType, normalizedRoleType)
+                    .or().isNull(DeptDO::getRoleType)
+                    .or().eq(DeptDO::getRoleType, ""));
+        } else {
+            query.eq(DeptDO::getRoleType, normalizedRoleType);
+        }
+        return selectOne(query);
+    }
+
+    /**
      * 查询数量By父级编号。
      *
      * @param parentId 父级编号

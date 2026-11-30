@@ -203,7 +203,7 @@ async function submitForm() {
       code: form.code.trim(),
       sort: form.sort,
       status: form.status,
-      remark: form.remark.trim() || undefined,
+      remark: form.id ? form.remark.trim() : form.remark.trim() || undefined,
     };
     if (form.id) {
       await updateRoleApi(payload);

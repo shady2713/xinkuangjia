@@ -398,6 +398,67 @@ class PermissionServiceImplSecurityTest {
         }
     }
 
+    /** 验证非超管不得反向篡改拥有自己未持有菜单的角色，防止纵向破坏高权限角色。 */
+    @Test
+    void assignRoleMenuRejectsSabotagingRoleWithHigherMenus() {
+        setLoginUser(20L);
+        RoleDO targetRole = new RoleDO();
+        targetRole.setId(5L);
+        targetRole.setRoleType(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        when(roleService.getRole(5L)).thenReturn(targetRole);
+        when(userService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+
+        RoleDO operatorRole = buildOperatorRole(DataScopeEnum.SELF.getScope());
+        doReturn(List.of(operatorRole)).when(permissionService).getEnableUserRoleListByUserIdFromCache(20L);
+        when(roleService.hasAnySuperAdmin(Set.of(2L))).thenReturn(false);
+
+        // 操作员仅持有菜单 100，目标角色原有菜单 200（操作员未持有）
+        doReturn(Set.of(100L)).when(permissionService).getRoleMenuListByRoleId(Set.of(2L));
+        com.basicframework.module.system.dal.dataobject.permission.RoleMenuDO existingHighMenu =
+                new com.basicframework.module.system.dal.dataobject.permission.RoleMenuDO();
+        existingHighMenu.setRoleId(5L);
+        existingHighMenu.setMenuId(200L);
+        when(roleMenuMapper.selectListByRoleId(5L)).thenReturn(List.of(existingHighMenu));
+
+        assertThatThrownBy(() -> permissionService.assignRoleMenu(5L, Set.of()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+    }
+
+    /** 验证即便是 super_admin 为角色分配 DEPT_CUSTOM 时，也必须校验部门存在、启用且同平台，并清空非 DEPT_CUSTOM 部门集。 */
+    @Test
+    void assignRoleDataScopeClearsDeptsForNonCustomAndValidatesDeptCustomForSuperAdmin() {
+        setLoginUser(1L);
+        RoleDO targetRole = new RoleDO();
+        targetRole.setId(5L);
+        targetRole.setRoleType(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+        when(roleService.getRole(5L)).thenReturn(targetRole);
+        when(userService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+
+        RoleDO superRole = buildOperatorRole(DataScopeEnum.ALL.getScope());
+        superRole.setCode("super_admin");
+        superRole.setRoleType(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+        doReturn(List.of(superRole)).when(permissionService).getEnableUserRoleListByUserIdFromCache(1L);
+        when(roleService.hasAnySuperAdmin(Set.of(2L))).thenReturn(true);
+
+        // 非 DEPT_CUSTOM 必须清空 dataScopeDeptIds
+        permissionService.assignRoleDataScope(5L, DataScopeEnum.SELF.getScope(), Set.of(999L));
+        verify(roleService).updateRoleDataScope(5L, DataScopeEnum.SELF.getScope(), Collections.emptySet());
+
+        // DEPT_CUSTOM 存在跨平台部门时拒绝
+        com.basicframework.module.system.dal.dataobject.dept.DeptDO wrongPlatformDept =
+                new com.basicframework.module.system.dal.dataobject.dept.DeptDO();
+        wrongPlatformDept.setId(88L);
+        wrongPlatformDept.setStatus(CommonStatusEnum.ENABLE.getStatus());
+        wrongPlatformDept.setRoleType(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        when(deptService.getDeptList(Set.of(88L))).thenReturn(List.of(wrongPlatformDept));
+
+        assertThatThrownBy(() -> permissionService.assignRoleDataScope(
+                5L, DataScopeEnum.DEPT_CUSTOM.getScope(), Set.of(88L)))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+    }
+
     /** 构造业务管理平台菜单节点。 */
     private static MenuDO buildMenu(Long id, Long parentId, Integer status) {
         MenuDO menu = new MenuDO();

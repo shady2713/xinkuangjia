@@ -10,15 +10,19 @@ import com.basicframework.module.system.controller.admin.dict.vo.data.DictDataSa
 import com.basicframework.module.system.dal.dataobject.dict.DictDataDO;
 import com.basicframework.module.system.dal.dataobject.dict.DictTypeDO;
 import com.basicframework.module.system.dal.mysql.dict.DictDataMapper;
+import com.basicframework.framework.dict.core.DictFrameworkUtils;
 import com.google.common.annotations.VisibleForTesting;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.*;
@@ -90,6 +94,7 @@ public class DictDataServiceImpl implements DictDataService {
      * @return 字典数据编号
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public Long createDictData(DictDataSaveReqVO createReqVO) {
         String normalizedDictType = cn.hutool.core.util.StrUtil.trim(createReqVO.getDictType());
         String normalizedLabel = cn.hutool.core.util.StrUtil.trim(createReqVO.getLabel());
@@ -103,6 +108,7 @@ public class DictDataServiceImpl implements DictDataService {
         dictData.setLabel(normalizedLabel);
         dictData.setValue(normalizedValue);
         dictDataMapper.insert(dictData);
+        DictFrameworkUtils.clearCache();
         return dictData.getId();
     }
 
@@ -112,6 +118,7 @@ public class DictDataServiceImpl implements DictDataService {
      * @param updateReqVO 字典数据更新参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void updateDictData(DictDataSaveReqVO updateReqVO) {
         if (updateReqVO.getId() == null) {
             throw exception(DICT_DATA_NOT_EXISTS);
@@ -128,6 +135,7 @@ public class DictDataServiceImpl implements DictDataService {
         updateObj.setLabel(normalizedLabel);
         updateObj.setValue(normalizedValue);
         dictDataMapper.updateById(updateObj);
+        DictFrameworkUtils.clearCache();
     }
 
     /**
@@ -136,12 +144,14 @@ public class DictDataServiceImpl implements DictDataService {
      * @param id 字典数据编号
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void deleteDictData(Long id) {
         if (id == null) {
             throw exception(DICT_DATA_NOT_EXISTS);
         }
         validateDictDataExists(id);
         dictDataMapper.deleteById(id);
+        DictFrameworkUtils.clearCache();
     }
 
     /**
@@ -150,8 +160,24 @@ public class DictDataServiceImpl implements DictDataService {
      * @param ids 字典数据编号列表
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public void deleteDictDataList(List<Long> ids) {
-        dictDataMapper.deleteByIds(ids);
+        if (CollUtil.isEmpty(ids)) {
+            return;
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id == null) {
+                throw exception(DICT_DATA_NOT_EXISTS);
+            }
+            uniqueIds.add(id);
+        }
+        List<DictDataDO> existing = dictDataMapper.selectByIds(uniqueIds);
+        if (existing.size() != uniqueIds.size()) {
+            throw exception(DICT_DATA_NOT_EXISTS);
+        }
+        dictDataMapper.deleteByIds(uniqueIds);
+        DictFrameworkUtils.clearCache();
     }
 
     /**

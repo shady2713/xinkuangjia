@@ -5,6 +5,7 @@ import com.basicframework.framework.mybatis.core.mapper.BaseMapperX;
 import com.basicframework.framework.mybatis.core.query.LambdaQueryWrapperX;
 import com.basicframework.module.system.controller.admin.logger.vo.operatelog.OperateLogPageReqVO;
 import com.basicframework.module.system.dal.dataobject.logger.OperateLogDO;
+import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import lombok.Data;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -29,14 +30,71 @@ public interface OperateLogMapper extends BaseMapperX<OperateLogDO> {
      * @return 查询结果
      */
     default PageResult<OperateLogDO> selectPage(OperateLogPageReqVO pageReqDTO) {
-        return selectPage(pageReqDTO, new LambdaQueryWrapperX<OperateLogDO>()
+        return selectPage(pageReqDTO, buildBaseQuery(pageReqDTO));
+    }
+
+    /**
+     * 按操作者管理平台及部门数据权限分页查询操作日志。
+     *
+     * @param pageReqDTO 分页条件
+     * @param operatorPlatformType 操作者管理平台类型
+     * @param includeUnattributed 是否允许查看系统内部任务（user_id 为空或 0）的操作日志，仅全范围 super_admin 可见
+     * @return 过滤后的操作日志分页
+     */
+    default PageResult<OperateLogDO> selectPageByPlatform(OperateLogPageReqVO pageReqDTO,
+                                                          String operatorPlatformType,
+                                                          boolean includeUnattributed) {
+        LambdaQueryWrapperX<OperateLogDO> query = buildBaseQuery(pageReqDTO);
+        applyPlatformFilter(query, operatorPlatformType, includeUnattributed);
+        return selectPage(pageReqDTO, query);
+    }
+
+    /**
+     * 按操作者管理平台及部门数据权限查询单条操作日志。
+     *
+     * @param id 操作日志编号
+     * @param operatorPlatformType 操作者管理平台类型
+     * @param includeUnattributed 是否允许查看系统内部任务（user_id 为空或 0）的操作日志
+     * @return 符合可见性边界的操作日志；不可见或不存在时返回 null
+     */
+    default OperateLogDO selectByIdByPlatform(Long id,
+                                              String operatorPlatformType,
+                                              boolean includeUnattributed) {
+        LambdaQueryWrapperX<OperateLogDO> query = new LambdaQueryWrapperX<OperateLogDO>()
+                .eq(OperateLogDO::getId, id);
+        applyPlatformFilter(query, operatorPlatformType, includeUnattributed);
+        return selectOne(query);
+    }
+
+    private static LambdaQueryWrapperX<OperateLogDO> buildBaseQuery(OperateLogPageReqVO pageReqDTO) {
+        return new LambdaQueryWrapperX<OperateLogDO>()
                 .eqIfPresent(OperateLogDO::getUserId, pageReqDTO.getUserId())
                 .eqIfPresent(OperateLogDO::getBizId, pageReqDTO.getBizId())
                 .likeIfPresent(OperateLogDO::getType, pageReqDTO.getType())
                 .likeIfPresent(OperateLogDO::getSubType, pageReqDTO.getSubType())
                 .likeIfPresent(OperateLogDO::getAction, pageReqDTO.getAction())
                 .betweenIfPresent(OperateLogDO::getCreateTime, pageReqDTO.getCreateTime())
-                .orderByDesc(OperateLogDO::getId));
+                .orderByDesc(OperateLogDO::getId);
+    }
+
+    private static void applyPlatformFilter(LambdaQueryWrapperX<OperateLogDO> query,
+                                            String operatorPlatformType,
+                                            boolean includeUnattributed) {
+        String normalizedPlatform = AdminPlatformTypeEnum.defaultType(operatorPlatformType);
+        if (AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedPlatform)) {
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
+                            + " AND u.deleted = 0 AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
+                    normalizedPlatform, "");
+        } else if (includeUnattributed) {
+            query.apply("(system_operate_log.user_id IS NULL OR system_operate_log.user_id = 0"
+                            + " OR EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
+                            + " AND u.deleted = 0 AND u.user_type = {0}))",
+                    normalizedPlatform);
+        } else {
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
+                            + " AND u.deleted = 0 AND u.user_type = {0})",
+                    normalizedPlatform);
+        }
     }
 
     /**

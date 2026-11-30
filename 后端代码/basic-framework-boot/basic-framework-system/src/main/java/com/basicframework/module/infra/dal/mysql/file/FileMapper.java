@@ -22,11 +22,46 @@ public interface FileMapper extends BaseMapperX<FileDO> {
      * @return 文件分页结果
      */
     default PageResult<FileDO> selectPage(FilePageReqVO reqVO) {
-        return selectPage(reqVO, new LambdaQueryWrapperX<FileDO>()
+        return selectPage(reqVO, buildBasePageQuery(reqVO));
+    }
+
+    /**
+     * 按操作者所属管理平台及部门数据权限分页查询文件元数据。
+     *
+     * @param reqVO 分页查询条件
+     * @param operatorPlatformType 操作者管理平台类型（{@code super_admin} / {@code business_admin}）
+     * @param includeUnattributed 是否允许查看无创建人记录，仅全范围 super_admin 可见
+     * @return 过滤后的文件分页结果
+     */
+    default PageResult<FileDO> selectPageByPlatform(FilePageReqVO reqVO,
+                                                    String operatorPlatformType,
+                                                    boolean includeUnattributed) {
+        LambdaQueryWrapperX<FileDO> query = buildBasePageQuery(reqVO);
+        if ("super_admin".equals(operatorPlatformType)) {
+            if (includeUnattributed) {
+                query.apply("(infra_file.creator IS NULL OR infra_file.creator = {0}"
+                                + " OR EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
+                                + " AND u.deleted = 0 AND u.user_type = {1}))",
+                        "", "super_admin");
+            } else {
+                query.apply("EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
+                                + " AND u.deleted = 0 AND u.user_type = {0})",
+                        "super_admin");
+            }
+        } else {
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
+                            + " AND u.deleted = 0 AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
+                    "business_admin", "");
+        }
+        return selectPage(reqVO, query);
+    }
+
+    private static LambdaQueryWrapperX<FileDO> buildBasePageQuery(FilePageReqVO reqVO) {
+        return new LambdaQueryWrapperX<FileDO>()
                 .likeIfPresent(FileDO::getPath, reqVO.getPath())
                 .likeIfPresent(FileDO::getType, reqVO.getType())
                 .betweenIfPresent(FileDO::getCreateTime, reqVO.getCreateTime())
-                .orderByDesc(FileDO::getId));
+                .orderByDesc(FileDO::getId);
     }
 
     /**

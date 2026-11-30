@@ -4,8 +4,14 @@ import com.basicframework.framework.xss.core.clean.XssCleaner;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Xss 请求 Wrapper
@@ -13,6 +19,13 @@ import java.util.Map;
  * @author shady
  */
 public class XssRequestWrapper extends HttpServletRequestWrapper {
+
+    /** 协议控制与认证头不属于富文本输入，跳过 HTML 实体清洗避免破坏凭据或标准头语义。 */
+    private static final Set<String> NON_HTML_HEADERS = Set.of(
+            "authorization", "cookie", "accept", "accept-encoding", "accept-language",
+            "content-type", "content-length", "host", "origin", "referer",
+            "range", "if-none-match", "if-modified-since", "x-forwarded-for", "x-real-ip"
+    );
 
     private final XssCleaner xssCleaner;
 
@@ -39,10 +52,15 @@ public class XssRequestWrapper extends HttpServletRequestWrapper {
         Map<String, String[]> parameters = super.getParameterMap();
         for (Map.Entry<String, String[]> entry : parameters.entrySet()) {
             String[] values = entry.getValue();
-            for (int i = 0; i < values.length; i++) {
-                values[i] = xssCleaner.clean(values[i]);
+            if (values == null) {
+                map.put(entry.getKey(), null);
+                continue;
             }
-            map.put(entry.getKey(), values);
+            String[] cleanedValues = new String[values.length];
+            for (int i = 0; i < values.length; i++) {
+                cleanedValues[i] = values[i] != null ? xssCleaner.clean(values[i]) : null;
+            }
+            map.put(entry.getKey(), cleanedValues);
         }
         return map;
     }
@@ -62,7 +80,7 @@ public class XssRequestWrapper extends HttpServletRequestWrapper {
         int count = values.length;
         String[] encodedValues = new String[count];
         for (int i = 0; i < count; i++) {
-            encodedValues[i] = xssCleaner.clean(values[i]);
+            encodedValues[i] = values[i] != null ? xssCleaner.clean(values[i]) : null;
         }
         return encodedValues;
     }
@@ -108,10 +126,34 @@ public class XssRequestWrapper extends HttpServletRequestWrapper {
     @Override
     public String getHeader(String name) {
         String value = super.getHeader(name);
-        if (value == null) {
-            return null;
+        if (value == null || isNonHtmlHeader(name)) {
+            return value;
         }
         return xssCleaner.clean(value);
+    }
+
+    /**
+     * 获取多值 Header，补齐 Spring MVC {@code @RequestHeader} 的清洗覆盖。
+     *
+     * @param name 请求头名称
+     * @return 清洗后的请求头枚举
+     */
+    @Override
+    public Enumeration<String> getHeaders(String name) {
+        Enumeration<String> headers = super.getHeaders(name);
+        if (headers == null || isNonHtmlHeader(name)) {
+            return headers;
+        }
+        List<String> cleaned = new ArrayList<>();
+        while (headers.hasMoreElements()) {
+            String value = headers.nextElement();
+            cleaned.add(value != null ? xssCleaner.clean(value) : null);
+        }
+        return Collections.enumeration(cleaned);
+    }
+
+    private static boolean isNonHtmlHeader(String name) {
+        return name != null && NON_HTML_HEADERS.contains(name.toLowerCase(Locale.ROOT));
     }
 
     // ============================ queryString ============================

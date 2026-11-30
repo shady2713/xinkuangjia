@@ -122,6 +122,7 @@ class AdminUserServiceImplTest {
     /** 验证导入时可见范围内同名部门不唯一，按行报告歧义且不创建用户。 */
     @Test
     void importUserReportsAmbiguousDeptName() {
+        setOperator(99L);
         ReflectionTestUtils.setField(userService, "userInitPassword", "Init#Pass1");
         DeptDO first = new DeptDO();
         first.setId(10L);
@@ -141,6 +142,27 @@ class AdminUserServiceImplTest {
         assertThat(resp.getCreateUsernames()).isEmpty();
         verify(deptService, never()).validateDeptList(any());
         verify(userMapper, never()).insert(any(AdminUserDO.class));
+    }
+
+    /** 验证导入不允许更新时，若目标用户名已在同平台存在则直接返回已存在，不泄露隐藏部门或高权账号身份。 */
+    @Test
+    void importUserDoesNotLeakHiddenAccountWhenUpdateNotSupported() {
+        setOperator(99L);
+        ReflectionTestUtils.setField(userService, "userInitPassword", "Init#Pass1");
+        AdminUserDO hiddenUser = buildUser(1L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        hiddenUser.setUsername("hidden_user");
+        when(userMapper.selectByUsernameAndUserType("hidden_user",
+                AdminPlatformTypeEnum.BUSINESS_ADMIN.getType())).thenReturn(hiddenUser);
+
+        UserImportExcelVO row = new UserImportExcelVO();
+        row.setUsername("hidden_user");
+        row.setNickname("Probe");
+        UserImportRespVO resp = userService.importUserList(List.of(row), false);
+
+        assertThat(resp.getFailureUsernames()).containsKey("hidden_user");
+        assertThat(resp.getFailureUsernames().get("hidden_user")).contains("存在");
+        verify(userMapper, never()).insert(any(AdminUserDO.class));
+        verify(userMapper, never()).updateById(any(AdminUserDO.class));
     }
 
     /** 验证管理员重置密码后置位首次改密标志。 */
@@ -237,6 +259,43 @@ class AdminUserServiceImplTest {
                 LoginResultEnum.PASSWORD_VERIFY_FAILED, 1L, null);
     }
 
+    /** 验证个人资料仅改昵称无需当前密码，但变更绑定手机号必须校验当前密码。 */
+    @Test
+    void profileMobileChangeRequiresCurrentPasswordWhileNicknameEditDoesNot() {
+        AdminUserDO user = buildUser(1L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        user.setMobile("13800001111");
+        user.setPassword(passwordEncoder.encode("Current#Pass1"));
+        when(userMapper.selectById(1L)).thenReturn(user);
+
+        var nicknameOnly = new com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdateReqVO();
+        nicknameOnly.setNickname("New Nickname");
+        nicknameOnly.setMobile("13800001111");
+        userService.updateUserProfile(1L, nicknameOnly);
+        verify(userMapper).updateById(any(AdminUserDO.class));
+
+        var mobileChangeNoPwd = new com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdateReqVO();
+        mobileChangeNoPwd.setNickname("New Nickname");
+        mobileChangeNoPwd.setMobile("13900002222");
+        assertThatThrownBy(() -> userService.updateUserProfile(1L, mobileChangeNoPwd))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(USER_PASSWORD_FAILED.getCode()));
+
+        var mobileChangeWrongPwd = new com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdateReqVO();
+        mobileChangeWrongPwd.setNickname("New Nickname");
+        mobileChangeWrongPwd.setMobile("13900002222");
+        mobileChangeWrongPwd.setCurrentPassword("Wrong#Pass1");
+        assertThatThrownBy(() -> userService.updateUserProfile(1L, mobileChangeWrongPwd))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(USER_PASSWORD_FAILED.getCode()));
+
+        var mobileChangeOk = new com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdateReqVO();
+        mobileChangeOk.setNickname("New Nickname");
+        mobileChangeOk.setMobile("13900002222");
+        mobileChangeOk.setCurrentPassword("Current#Pass1");
+        userService.updateUserProfile(1L, mobileChangeOk);
+        verify(userMapper, org.mockito.Mockito.times(2)).updateById(any(AdminUserDO.class));
+    }
+
     /** 验证删除用户后立即发布令牌失效事件。 */
     @Test
     void deleteUserRevokesTokens() {
@@ -254,15 +313,61 @@ class AdminUserServiceImplTest {
                 UserTokenInvalidationReasonEnum.USER_DELETED));
     }
 
-    /** 验证管理员创建用户时置位首次改密标志。 */
+    /** 验证操作员不得通过编辑、改状态、单删或批删停用/删除当前登录账号自身。 */
     @Test
-    void createUserSetsChangeRequiredFlag() {
-        when(userMapper.selectByUsernameAndUserType("created-user",
-                AdminPlatformTypeEnum.SUPER_ADMIN.getType())).thenReturn(null);
+    void selfDisableAndSelfDeleteAreBlocked() {
+        setOperator(10L);
+        AdminUserDO selfUser = buildUser(10L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        selfUser.setStatus(CommonStatusEnum.ENABLE.getStatus());
+        selfUser.setDeptId(100L);
+        when(userMapper.selectByIds(List.of(10L))).thenReturn(List.of(selfUser));
+
+        assertThatThrownBy(() -> userService.updateUserStatus(
+                10L, CommonStatusEnum.DISABLE.getStatus(), AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .isInstanceOf(ServiceException.class);
+        assertThatThrownBy(() -> userService.deleteUser(10L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .isInstanceOf(ServiceException.class);
+        assertThatThrownBy(() -> userService.deleteUserList(List.of(10L), AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .isInstanceOf(ServiceException.class);
+
+        UserSaveReqVO disableSelfReq = new UserSaveReqVO();
+        disableSelfReq.setId(10L);
+        disableSelfReq.setUsername("test-user");
+        disableSelfReq.setNickname("Self");
+        disableSelfReq.setDeptId(100L);
+        disableSelfReq.setStatus(CommonStatusEnum.DISABLE.getStatus());
+        assertThatThrownBy(() -> userService.updateUser(disableSelfReq, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .isInstanceOf(ServiceException.class);
+        verify(userMapper, never()).updateById(any(AdminUserDO.class));
+        verify(userMapper, never()).deleteById(any(Long.class));
+    }
+
+    /** 验证管理员创建用户时置位首次改密标志，且受限部门管理员不得创建无部门账号。 */
+    @Test
+    void createUserSetsChangeRequiredFlagAndGuardsNullDeptId() {
+        setOperator(99L);
+        PermissionService permissionService = mock(PermissionService.class);
+        when(permissionServiceProvider.getIfAvailable()).thenReturn(permissionService);
+        var limitedPerm = new com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO();
+        limitedPerm.setAll(false);
+        limitedPerm.setDeptIds(Set.of(10L));
+        when(permissionService.getDeptDataPermission(99L)).thenReturn(limitedPerm);
+
         UserSaveReqVO reqVO = new UserSaveReqVO();
         reqVO.setUsername("created-user");
         reqVO.setNickname("Created User");
         reqVO.setPassword("Init#Pass1");
+
+        assertThatThrownBy(() -> userService.createUser(reqVO, AdminPlatformTypeEnum.SUPER_ADMIN.getType()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        verify(userMapper, never()).insert(any(AdminUserDO.class));
+
+        var allPerm = new com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO();
+        allPerm.setAll(true);
+        when(permissionService.getDeptDataPermission(99L)).thenReturn(allPerm);
+        when(userMapper.selectByUsernameAndUserType("created-user",
+                AdminPlatformTypeEnum.SUPER_ADMIN.getType())).thenReturn(null);
 
         userService.createUser(reqVO, AdminPlatformTypeEnum.SUPER_ADMIN.getType());
 
@@ -275,6 +380,7 @@ class AdminUserServiceImplTest {
     /** 验证更新用户时在当前数据权限范围内校验目标用户可见性，数据权限过滤返回空时拒绝越权更新。 */
     @Test
     void updateUserRejectsInvisibleTargetInDataScope() {
+        setOperator(99L);
         when(userMapper.selectById(999L)).thenReturn(null);
         UserSaveReqVO reqVO = new UserSaveReqVO();
         reqVO.setId(999L);
@@ -326,6 +432,9 @@ class AdminUserServiceImplTest {
         setOperator(99L);
         PermissionService permissionService = mock(PermissionService.class);
         when(permissionServiceProvider.getIfAvailable()).thenReturn(permissionService);
+        var allPerm = new com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO();
+        allPerm.setAll(true);
+        when(permissionService.getDeptDataPermission(99L)).thenReturn(allPerm);
         AdminUserDO oldUser = buildUser(2L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
         oldUser.setStatus(CommonStatusEnum.ENABLE.getStatus());
         when(userMapper.selectById(2L)).thenReturn(oldUser);

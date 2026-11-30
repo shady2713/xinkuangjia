@@ -23,6 +23,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.validation.annotation.Validated;
 
 import jakarta.annotation.Resource;
@@ -58,6 +59,7 @@ public class DeptServiceImpl implements DeptService {
      * @return 操作结果
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public Long createDept(DeptSaveReqVO createReqVO) {
@@ -68,15 +70,18 @@ public class DeptServiceImpl implements DeptService {
         validateRootDeptCreationAuthority(createReqVO.getParentId());
         // 校验父部门的有效性
         validateParentDept(null, createReqVO.getParentId());
-        // 校验部门名的唯一性（去除首尾空白防止前导空格绕过唯一性检查）
+        String targetRoleType = resolveDeptRoleType(createReqVO.getParentId());
+        // 校验负责人存在、启用且归属同平台
+        validateLeaderUser(createReqVO.getLeaderUserId(), targetRoleType);
+        // 校验部门名的唯一性（忽略数据权限防止受限管理员与隐藏同级部门重名，同时按平台隔离）
         String normalizedName = StrUtil.trim(createReqVO.getName());
-        validateDeptNameUnique(null, createReqVO.getParentId(), normalizedName);
+        validateDeptNameUnique(null, createReqVO.getParentId(), normalizedName, targetRoleType);
 
         // 插入部门；优先继承父部门平台归属，根部门则跟随当前登录管理员平台类型（无上下文时默认 super_admin）。
         DeptDO dept = BeanUtils.toBean(createReqVO, DeptDO.class);
         dept.setId(null);
         dept.setName(normalizedName);
-        dept.setRoleType(resolveDeptRoleType(createReqVO.getParentId()));
+        dept.setRoleType(targetRoleType);
         deptMapper.insert(dept);
         return dept.getId();
     }
@@ -110,6 +115,7 @@ public class DeptServiceImpl implements DeptService {
      * @param updateReqVO updateReqVO 参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void updateDept(DeptSaveReqVO updateReqVO) {
@@ -129,9 +135,13 @@ public class DeptServiceImpl implements DeptService {
         }
         // 校验父部门的有效性
         validateParentDept(updateReqVO.getId(), updateReqVO.getParentId());
+        String targetRoleType = existing != null && StrUtil.isNotBlank(existing.getRoleType())
+                ? existing.getRoleType() : resolveDeptRoleType(updateReqVO.getParentId());
+        // 校验负责人存在、启用且归属同平台
+        validateLeaderUser(updateReqVO.getLeaderUserId(), targetRoleType);
         // 校验部门名的唯一性（去除首尾空白防止前导空格绕过唯一性检查）
         String normalizedName = StrUtil.trim(updateReqVO.getName());
-        validateDeptNameUnique(updateReqVO.getId(), updateReqVO.getParentId(), normalizedName);
+        validateDeptNameUnique(updateReqVO.getId(), updateReqVO.getParentId(), normalizedName, targetRoleType);
 
         // 更新部门（禁止篡改平台归属 roleType）
         DeptDO updateObj = BeanUtils.toBean(updateReqVO, DeptDO.class);
@@ -141,11 +151,35 @@ public class DeptServiceImpl implements DeptService {
     }
 
     /**
+     * 校验部门负责人（若指定）在当前操作者可见范围内真实存在、处于启用状态且归属同一管理平台。
+     */
+    private void validateLeaderUser(Long leaderUserId, String targetRoleType) {
+        if (leaderUserId == null) {
+            return;
+        }
+        AdminUserService userService = adminUserServiceProvider != null ? adminUserServiceProvider.getIfAvailable() : null;
+        if (userService == null) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        var leader = userService.getUser(leaderUserId);
+        if (leader == null) {
+            throw exception(USER_NOT_EXISTS);
+        }
+        if (!AdminPlatformTypeEnum.isSame(leader.getUserType(), targetRoleType)) {
+            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        if (CommonStatusEnum.isDisable(leader.getStatus())) {
+            throw exception(USER_IS_DISABLE, leader.getNickname());
+        }
+    }
+
+    /**
      * 删除部门。
      *
      * @param id 主键编号
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void deleteDept(Long id) {
@@ -171,6 +205,7 @@ public class DeptServiceImpl implements DeptService {
      * @param ids ids 编号集合
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void deleteDeptList(List<Long> ids) {
@@ -329,7 +364,13 @@ public class DeptServiceImpl implements DeptService {
      */
     @VisibleForTesting
     void validateDeptNameUnique(Long id, Long parentId, String name) {
-        DeptDO dept = deptMapper.selectByParentIdAndName(parentId, name);
+        validateDeptNameUnique(id, parentId, name, null);
+    }
+
+    private void validateDeptNameUnique(Long id, Long parentId, String name, String roleType) {
+        DeptDO dept = DataPermissionUtils.executeIgnore(() -> StrUtil.isNotBlank(roleType)
+                ? deptMapper.selectByParentIdAndNameAndRoleType(parentId, name, roleType)
+                : deptMapper.selectByParentIdAndName(parentId, name));
         if (dept == null) {
             return;
         }

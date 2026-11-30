@@ -1,36 +1,46 @@
 package com.basicframework.module.system.service.oauth2;
 
 import com.basicframework.framework.common.enums.CommonStatusEnum;
+import com.basicframework.framework.common.enums.UserTypeEnum;
 import com.basicframework.framework.common.exception.ServiceException;
 import com.basicframework.framework.security.config.SecurityProperties;
+import com.basicframework.framework.security.core.LoginUser;
 import com.basicframework.module.system.controller.admin.oauth2.vo.client.OAuth2ClientSaveReqVO;
 import com.basicframework.module.system.dal.dataobject.oauth2.OAuth2ClientDO;
+import com.basicframework.module.system.dal.dataobject.user.AdminUserDO;
 import com.basicframework.module.system.dal.mysql.oauth2.OAuth2ClientMapper;
+import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import com.basicframework.module.system.enums.oauth2.OAuth2ClientConstants;
+import com.basicframework.module.system.service.user.AdminUserService;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
-import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.util.List;
 
+import static com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.BAD_REQUEST;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.OAUTH2_CLIENT_AUTHORIZED_GRANT_TYPE_NOT_EXISTS;
+import static com.basicframework.module.system.enums.ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * 验证管理后台内部会话客户端不依赖持久化默认客户端。
+ * 验证管理后台内部会话客户端、超管平台隔离与客户端保存安全契约。
  *
  * @author shady
  */
@@ -43,12 +53,16 @@ class OAuth2ClientServiceImplTest {
     private PasswordEncoder passwordEncoder;
     @Mock
     private org.springframework.cache.CacheManager cacheManager;
+    @Mock
+    private ObjectProvider<AdminUserService> adminUserServiceProvider;
+    @Mock
+    private AdminUserService adminUserService;
 
     private SecurityProperties securityProperties;
     private OAuth2ClientServiceImpl oauth2ClientService;
 
     /**
-     * 构造只暴露内部会话客户端的服务实例。
+     * 构造只暴露内部会话客户端的服务实例，并默认挂载 super_admin 操作者上下文。
      */
     @BeforeEach
     void setUp() {
@@ -58,6 +72,14 @@ class OAuth2ClientServiceImplTest {
         ReflectionTestUtils.setField(oauth2ClientService, "passwordEncoder", passwordEncoder);
         ReflectionTestUtils.setField(oauth2ClientService, "cacheManager", cacheManager);
         ReflectionTestUtils.setField(oauth2ClientService, "securityProperties", securityProperties);
+        ReflectionTestUtils.setField(oauth2ClientService, "adminUserServiceProvider", adminUserServiceProvider);
+
+        setSuperAdminOperator(1L);
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
     }
 
     /** 验证内部客户端启用、无授权类型、有效期来自会话配置且不查询数据库。 */
@@ -83,6 +105,57 @@ class OAuth2ClientServiceImplTest {
                 .isInstanceOfSatisfying(ServiceException.class, ex -> assertThat(ex.getCode())
                         .isEqualTo(OAUTH2_CLIENT_AUTHORIZED_GRANT_TYPE_NOT_EXISTS.getCode()));
         verify(oauth2ClientMapper, never()).insert(any(OAuth2ClientDO.class));
+    }
+
+    /** 验证禁止创建保留客户端标识（system-admin / default）。 */
+    @Test
+    void createRejectsReservedClientIds() {
+        for (String reservedId : List.of(
+                OAuth2ClientConstants.CLIENT_ID_SYSTEM, OAuth2ClientConstants.CLIENT_ID_LEGACY_DEFAULT)) {
+            OAuth2ClientSaveReqVO req = buildSaveReq(null, List.of("client_credentials"));
+            req.setClientId(reservedId);
+            req.setSecret("ValidClientSecret#123");
+            assertThatThrownBy(() -> oauth2ClientService.createOAuth2Client(req))
+                    .isInstanceOfSatisfying(ServiceException.class,
+                            ex -> assertThat(ex.getCode()).isEqualTo(
+                                    com.basicframework.module.system.enums.ErrorCodeConstants.OAUTH2_CLIENT_EXISTS.getCode()));
+        }
+        verify(oauth2ClientMapper, never()).insert(any(OAuth2ClientDO.class));
+    }
+
+    /** 验证超过 BCrypt 72 UTF-8 字节上限的客户端密钥在 Bean Validation 和服务层均被拒绝。 */
+    @Test
+    void createRejectsSecretExceeding72Utf8Bytes() {
+        OAuth2ClientSaveReqVO req = buildSaveReq(null, List.of("client_credentials"));
+        req.setSecret("密".repeat(25)); // 75 UTF-8 bytes
+        assertThat(req.isSecretByteLengthValid()).isFalse();
+        assertThatThrownBy(() -> oauth2ClientService.createOAuth2Client(req))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(
+                                com.basicframework.module.system.enums.ErrorCodeConstants.OAUTH2_CLIENT_CLIENT_SECRET_ERROR.getCode()));
+        verify(oauth2ClientMapper, never()).insert(any(OAuth2ClientDO.class));
+    }
+
+    /** 验证非 super_admin 平台操作者及缺少登录上下文时按 fail-closed 拒绝管理 OAuth2 客户端。 */
+    @Test
+    void rejectsNonSuperAdminPlatformOperator() {
+        SecurityContextHolder.clearContext();
+        assertThatThrownBy(() -> oauth2ClientService.deleteOAuth2Client(1L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+
+        LoginUser bizLogin = new LoginUser();
+        bizLogin.setId(2L);
+        bizLogin.setUserType(UserTypeEnum.ADMIN.getValue());
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(bizLogin, null));
+        when(adminUserService.getLoginUserTypeOrDefault())
+                .thenReturn(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+
+        assertThatThrownBy(() -> oauth2ClientService.deleteOAuth2Client(1L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        verify(oauth2ClientMapper, never()).deleteById(any(Long.class));
     }
 
     /** 验证更新时未变化的历史授权类型原样保留。 */
@@ -121,6 +194,17 @@ class OAuth2ClientServiceImplTest {
                 .isInstanceOfSatisfying(ServiceException.class, ex -> assertThat(ex.getCode())
                         .isEqualTo(OAUTH2_CLIENT_AUTHORIZED_GRANT_TYPE_NOT_EXISTS.getCode()));
         verify(oauth2ClientMapper, never()).updateById(any(OAuth2ClientDO.class));
+    }
+
+    private void setSuperAdminOperator(Long operatorId) {
+        LoginUser loginUser = new LoginUser();
+        loginUser.setId(operatorId);
+        loginUser.setUserType(UserTypeEnum.ADMIN.getValue());
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(loginUser, null));
+        lenient().when(adminUserServiceProvider.getIfAvailable()).thenReturn(adminUserService);
+        lenient().when(adminUserService.getLoginUserTypeOrDefault())
+                .thenReturn(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
     }
 
     /** 构造启用的合成客户端。 */

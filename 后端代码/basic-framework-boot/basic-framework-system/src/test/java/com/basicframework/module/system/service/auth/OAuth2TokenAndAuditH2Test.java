@@ -110,8 +110,10 @@ class OAuth2TokenAndAuditH2Test {
     @Autowired private AdminUserMapper adminUserMapper;
     @Autowired private OAuth2AccessTokenMapper oauth2AccessTokenMapper;
     @Autowired private LoginLogMapper loginLogMapper;
+    @Autowired private LoginLogService loginLogService;
     @Autowired private AdminAuthService adminAuthService;
     @Autowired private PermissionCommonApi permissionCommonApi;
+    @Autowired private PermissionService permissionService;
     @Autowired private AdminUserService adminUserService;
     @Autowired private SmsCodeService smsCodeService;
     @Autowired private SecurityAuditService securityAuditService;
@@ -120,7 +122,7 @@ class OAuth2TokenAndAuditH2Test {
     @BeforeEach
     void setUp() throws Exception {
         clearContexts();
-        reset(permissionCommonApi, adminUserService, smsCodeService);
+        reset(permissionCommonApi, permissionService, adminUserService, smsCodeService);
         try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
             for (String table : List.of("system_login_log", "system_oauth2_access_token", "system_users", "system_dept")) {
                 stmt.execute("DELETE FROM " + table);
@@ -241,6 +243,58 @@ class OAuth2TokenAndAuditH2Test {
         assertThat(adminUserMapper.selectById(dept10User.getId()).getStatus()).isEqualTo(1);
     }
 
+    /** 验证登录日志分页在 H2 真实 SQL 下按平台与部门数据权限隔离，且未归属日志（user_id=0）仅对 super_admin+ALL 可见。 */
+    @Test
+    void loginLogPageEnforcesPlatformAndUnattributedIsolation() {
+        AdminUserDO bizD10 = insertUser("biz_d10", "13900004401", 10L, 0, "business_admin");
+        AdminUserDO bizD20 = insertUser("biz_d20", "13900004402", 20L, 0, "business_admin");
+        AdminUserDO superOp = insertUser("sup_op", "13900004403", 10L, 0, "super_admin");
+        insertLoginLog(bizD10.getId(), "biz_d10");
+        insertLoginLog(bizD20.getId(), "biz_d20");
+        insertLoginLog(superOp.getId(), "sup_op");
+        insertLoginLog(0L, "unknown-probe");
+
+        var pageReq = new com.basicframework.module.system.controller.admin.logger.vo.loginlog.LoginLogPageReqVO();
+
+        // 1. 业务管理员（ALL 权限）只能看到 business_admin 平台日志，不可见 super_admin 及 user_id=0 未归属日志
+        SecurityFrameworkUtils.setLoginUser(adminUser(bizD10.getId()), new MockHttpServletRequest());
+        when(permissionCommonApi.getDeptDataPermission(bizD10.getId())).thenReturn(perm(true, Set.of()));
+        when(permissionService.getDeptDataPermission(bizD10.getId())).thenReturn(perm(true, Set.of()));
+        PageResult<LoginLogDO> bizAll = loginLogService.getLoginLogPage(pageReq);
+        assertThat(bizAll.getList()).extracting(LoginLogDO::getUsername)
+                .containsExactlyInAnyOrder("biz_d10", "biz_d20");
+
+        // 2. 业务管理员（仅 dept 10 权限）只能看到 dept 10 业务日志（使用新的 LoginUser 模拟新请求避免复用上一次请求级数据权限缓存）
+        SecurityFrameworkUtils.setLoginUser(adminUser(bizD10.getId()), new MockHttpServletRequest());
+        when(permissionCommonApi.getDeptDataPermission(bizD10.getId())).thenReturn(perm(false, Set.of(10L)));
+        when(permissionService.getDeptDataPermission(bizD10.getId())).thenReturn(perm(false, Set.of(10L)));
+        PageResult<LoginLogDO> bizDept10 = loginLogService.getLoginLogPage(pageReq);
+        assertThat(bizDept10.getList()).extracting(LoginLogDO::getUsername)
+                .containsExactly("biz_d10");
+
+        // 3. 超级管理员平台（ALL 权限）可见 super_admin 平台日志与 user_id=0 未归属日志，不可见 business_admin 日志
+        SecurityFrameworkUtils.setLoginUser(adminUser(superOp.getId()), new MockHttpServletRequest());
+        when(permissionCommonApi.getDeptDataPermission(superOp.getId())).thenReturn(perm(true, Set.of()));
+        when(permissionService.getDeptDataPermission(superOp.getId())).thenReturn(perm(true, Set.of()));
+        PageResult<LoginLogDO> superAll = loginLogService.getLoginLogPage(pageReq);
+        assertThat(superAll.getList()).extracting(LoginLogDO::getUsername)
+                .containsExactlyInAnyOrder("sup_op", "unknown-probe");
+    }
+
+    /** 插入测试登录日志。 */
+    private void insertLoginLog(Long userId, String username) {
+        LoginLogDO log = new LoginLogDO();
+        log.setLogType(LoginLogTypeEnum.LOGIN_USERNAME.getType());
+        log.setTraceId("");
+        log.setUserId(userId);
+        log.setUserType(UserTypeEnum.ADMIN.getValue());
+        log.setUsername(username);
+        log.setResult(LoginResultEnum.SUCCESS.getResult());
+        log.setUserIp("127.0.0.1");
+        log.setUserAgent("junit");
+        loginLogMapper.insert(log);
+    }
+
     /** 插入测试用户。 */
     private AdminUserDO insertUser(String username, String mobile, Long deptId, Integer status, String userType) {
         AdminUserDO u = AdminUserDO.builder().username(username).password("pwd").passwordChangeRequired(false)
@@ -351,6 +405,8 @@ class OAuth2TokenAndAuditH2Test {
         @Bean LoginLogMapper loginLogMapper(SqlSessionTemplate t) { return t.getMapper(LoginLogMapper.class); }
         /** 注册 Mock 权限 API。 */
         @Bean PermissionCommonApi permissionCommonApi() { return mock(PermissionCommonApi.class); }
+        /** 注册 Mock 权限服务（供登录日志服务判定操作者数据范围）。 */
+        @Bean PermissionService permissionService() { return mock(PermissionService.class); }
         /** 在 TableInfo 就绪后注册部门数据权限规则。 */
         @Bean DeptDataPermissionRule deptDataPermissionRule(PermissionCommonApi api, SqlSessionFactory ignored) {
             DeptDataPermissionRule rule = new DeptDataPermissionRule(api);

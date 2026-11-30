@@ -43,11 +43,15 @@ defineOptions({ name: 'SystemMenu' });
 
 const loading = ref(false);
 const rawList = ref<MenuItem[]>([]);
+const fullMenuList = ref<MenuItem[]>([]);
 const treeList = computed(() =>
   handleTree(rawList.value as { id: number | string; parentId?: number | string }[]),
 );
+const fullTreeList = computed(() =>
+  handleTree(fullMenuList.value as { id: number | string; parentId?: number | string }[]),
+);
 const parentOptions = computed(() => [
-  { id: 0, name: '主类目', children: treeList.value },
+  { id: 0, name: '主类目', children: fullTreeList.value },
 ]);
 
 const query = reactive({
@@ -88,13 +92,26 @@ const formRules: FormRules = {
   permission: [maxLenRule('权限标识', FIELD_LIMITS.MENU_PERMISSION)],
 };
 
+async function loadFullMenuTree() {
+  try {
+    fullMenuList.value = await getMenuListApi({});
+  } catch (error) {
+    notifyUnhandledError(error);
+  }
+}
+
 async function loadList() {
   loading.value = true;
   try {
-    rawList.value = await getMenuListApi({
-      name: query.name.trim() || undefined,
+    const trimmedName = query.name.trim();
+    const list = await getMenuListApi({
+      name: trimmedName || undefined,
       status: query.status,
     });
+    rawList.value = list;
+    if (!trimmedName && query.status === undefined) {
+      fullMenuList.value = list;
+    }
   } catch (error) {
     notifyUnhandledError(error);
   } finally {
@@ -183,7 +200,7 @@ async function submitForm() {
     }
     ElMessage.success(form.id ? '修改成功' : '新增成功');
     formVisible.value = false;
-    await loadList();
+    await Promise.all([loadList(), loadFullMenuTree()]);
   } catch (error) {
     notifyUnhandledError(error);
   } finally {
@@ -195,7 +212,7 @@ async function handleDelete(row: MenuItem) {
   try {
     await deleteMenuApi(row.id);
     ElMessage.success('删除成功');
-    await loadList();
+    await Promise.all([loadList(), loadFullMenuTree()]);
   } catch (error) {
     notifyUnhandledError(error);
   }

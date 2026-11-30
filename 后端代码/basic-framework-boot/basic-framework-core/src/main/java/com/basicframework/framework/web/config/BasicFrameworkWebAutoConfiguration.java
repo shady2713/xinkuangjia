@@ -134,11 +134,23 @@ public class BasicFrameworkWebAutoConfiguration {
     @Bean
     @SuppressWarnings("InstantiationOfUtilityClass")
     public WebFrameworkUtils webFrameworkUtils(WebProperties webProperties) {
+        // 将配置的受信反向代理网段同步到 ServletUtils，防止内网终端伪造 X-Forwarded-For。
+        com.basicframework.framework.common.util.servlet.ServletUtils.setTrustedProxies(
+                webProperties.getTrustedProxies());
         // 由于 WebFrameworkUtils 需要使用到 webProperties 属性，所以注册为一个 Bean
         return new WebFrameworkUtils(webProperties);
     }
 
     // ========== Filter 相关 ==========
+
+    /**
+     * 创建链路追踪过滤器 Bean，为每个 HTTP 请求注入与日志系统对齐的 MDC {@code traceId}。
+     */
+    @Bean
+    public FilterRegistrationBean<com.basicframework.framework.web.core.filter.TraceFilter> traceFilterBean() {
+        return createFilterBean(new com.basicframework.framework.web.core.filter.TraceFilter(),
+                WebFilterOrderEnum.TRACE_FILTER);
+    }
 
     /**
      * 创建 CorsFilter Bean，解决跨域问题
@@ -202,7 +214,10 @@ public class BasicFrameworkWebAutoConfiguration {
     public RestTemplate restTemplate(
             RestTemplateBuilder restTemplateBuilder,
             @Qualifier("timestampSupportModuleBean") ObjectProvider<Module> timestampSupportModuleProvider) {
-        RestTemplate restTemplate = restTemplateBuilder.build();
+        RestTemplate restTemplate = restTemplateBuilder
+                .connectTimeout(java.time.Duration.ofSeconds(5))
+                .readTimeout(java.time.Duration.ofSeconds(15))
+                .build();
         ObjectMapper outboundMapper = buildOutboundObjectMapper(timestampSupportModuleProvider.getIfAvailable());
         List<HttpMessageConverter<?>> converters = restTemplate.getMessageConverters();
         for (int i = 0; i < converters.size(); i++) {

@@ -14,10 +14,12 @@ const emit = defineEmits<{
 
 const visible = ref(false);
 const loading = ref(false);
+const checking = ref(false);
 const backImage = ref('');
 const jigsawImage = ref('');
 const token = ref('');
 const secretKey = ref('');
+let challengeSeq = 0;
 
 const IMG_WIDTH = 360;
 const IMG_HEIGHT = 180;
@@ -31,12 +33,21 @@ const status = ref<'idle' | 'moving' | 'success' | 'fail'>('idle');
 const tipText = ref('');
 
 async function loadChallenge() {
+  const seq = ++challengeSeq;
+  detachListeners();
   loading.value = true;
+  checking.value = false;
+  dragging.value = false;
   status.value = 'idle';
   moveX.value = 0;
   tipText.value = '';
+  backImage.value = '';
+  jigsawImage.value = '';
+  token.value = '';
+  secretKey.value = '';
   try {
     const resp = await getCaptchaApi({ captchaType: 'blockPuzzle' });
+    if (seq !== challengeSeq) return;
     const body = resp.data;
     if (body?.repCode === '0000' && body.repData) {
       backImage.value = `data:image/png;base64,${body.repData.originalImageBase64}`;
@@ -47,9 +58,12 @@ async function loadChallenge() {
       tipText.value = body?.repMsg || '验证码加载失败，请重试';
     }
   } catch {
+    if (seq !== challengeSeq) return;
     tipText.value = '验证码服务异常，请点击刷新';
   } finally {
-    loading.value = false;
+    if (seq === challengeSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -59,7 +73,10 @@ function show() {
 }
 
 function close() {
+  challengeSeq += 1;
   visible.value = false;
+  checking.value = false;
+  dragging.value = false;
   detachListeners();
 }
 
@@ -71,7 +88,7 @@ function getClientX(e: MouseEvent | TouchEvent): number {
 }
 
 function onDragStart(e: MouseEvent | TouchEvent) {
-  if (loading.value || status.value === 'success') return;
+  if (loading.value || checking.value || !token.value || status.value === 'success') return;
   dragging.value = true;
   status.value = 'moving';
   startX.value = getClientX(e) - moveX.value;
@@ -114,31 +131,37 @@ function detachListeners() {
 }
 
 async function onDragEnd() {
-  if (!dragging.value) return;
+  if (!dragging.value || checking.value || !token.value) return;
   dragging.value = false;
+  checking.value = true;
   detachListeners();
 
+  const seq = challengeSeq;
+  const currentToken = token.value;
+  const currentSecretKey = secretKey.value;
   const scaledX = Math.round((moveX.value * BASE_WIDTH) / IMG_WIDTH);
   const pointStr = JSON.stringify({ x: scaledX, y: 5 });
-  const pointJson = secretKey.value
-    ? encryptCaptchaAes(pointStr, secretKey.value)
+  const pointJson = currentSecretKey
+    ? encryptCaptchaAes(pointStr, currentSecretKey)
     : pointStr;
 
   try {
     const resp = await checkCaptchaApi({
       captchaType: 'blockPuzzle',
       pointJson,
-      token: token.value,
+      token: currentToken,
     });
+    if (seq !== challengeSeq || !visible.value) return;
     const body = resp.data;
     if (body?.repCode === '0000') {
       status.value = 'success';
       tipText.value = '验证通过';
-      const rawVerify = `${token.value}---${pointStr}`;
-      const captchaVerification = secretKey.value
-        ? encryptCaptchaAes(rawVerify, secretKey.value)
+      const rawVerify = `${currentToken}---${pointStr}`;
+      const captchaVerification = currentSecretKey
+        ? encryptCaptchaAes(rawVerify, currentSecretKey)
         : rawVerify;
       scheduleTimer(() => {
+        if (seq !== challengeSeq || !visible.value) return;
         visible.value = false;
         emit('success', { captchaVerification });
       }, 450);
@@ -146,19 +169,25 @@ async function onDragEnd() {
       status.value = 'fail';
       tipText.value = '验证失败，请重试';
       scheduleTimer(() => {
-        if (visible.value) void loadChallenge();
+        if (seq === challengeSeq && visible.value) void loadChallenge();
       }, 700);
     }
   } catch {
+    if (seq !== challengeSeq || !visible.value) return;
     status.value = 'fail';
     tipText.value = '校验请求异常，请重试';
     scheduleTimer(() => {
-      if (visible.value) void loadChallenge();
+      if (seq === challengeSeq && visible.value) void loadChallenge();
     }, 700);
+  } finally {
+    if (seq === challengeSeq) {
+      checking.value = false;
+    }
   }
 }
 
 onBeforeUnmount(() => {
+  challengeSeq += 1;
   detachListeners();
 });
 

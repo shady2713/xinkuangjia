@@ -49,6 +49,8 @@ public class MenuServiceImpl implements MenuService {
     private ObjectProvider<PermissionService> permissionServiceProvider;
     @Resource
     private ObjectProvider<com.basicframework.module.system.service.user.AdminUserService> adminUserServiceProvider;
+    @Resource
+    private ObjectProvider<RoleService> roleServiceProvider;
 
 
     /**
@@ -58,8 +60,9 @@ public class MenuServiceImpl implements MenuService {
      * @return 操作结果
      */
     @Override
-    @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST, key = "#createReqVO.permission",
-            condition = "#createReqVO.permission != null")
+    @Transactional(rollbackFor = Exception.class)
+    @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST, key = "#createReqVO.permission.trim()",
+            condition = "#createReqVO.permission != null && !#createReqVO.permission.trim().isEmpty()")
     public Long createMenu(MenuSaveVO createReqVO) {
         validateOperatorMenuCreateAuthority(createReqVO);
         // 校验父菜单存在
@@ -68,14 +71,17 @@ public class MenuServiceImpl implements MenuService {
         // 校验菜单（自己）
         String normalizedName = StrUtil.trim(createReqVO.getName());
         String normalizedComponentName = StrUtil.trim(createReqVO.getComponentName());
-        validateMenuName(createReqVO.getParentId(), normalizedName, null);
-        validateMenuComponentName(normalizedComponentName, null);
+        String normalizedPermission = StrUtil.trimToEmpty(createReqVO.getPermission());
+        String normalizedMenuType = AdminPlatformTypeEnum.defaultType(createReqVO.getMenuType());
+        validateMenuName(createReqVO.getParentId(), normalizedName, null, normalizedMenuType);
+        validateMenuComponentName(normalizedComponentName, null, normalizedMenuType);
 
         // 插入数据库
         MenuDO menu = BeanUtils.toBean(createReqVO, MenuDO.class);
         menu.setId(null);
         menu.setName(normalizedName);
         menu.setComponentName(normalizedComponentName);
+        menu.setPermission(normalizedPermission);
         initMenuProperty(menu);
         menuMapper.insert(menu);
         // 返回
@@ -105,6 +111,7 @@ public class MenuServiceImpl implements MenuService {
      * @param updateReqVO updateReqVO 参数
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为 permission 如果变更，涉及到新老两个 permission。直接清理，简单有效
     public void updateMenu(MenuSaveVO updateReqVO) {
@@ -118,19 +125,27 @@ public class MenuServiceImpl implements MenuService {
         }
         // 非超管操作员不得篡改菜单权限、启停状态、父级挂载或平台归属，也不得修改自身未持有的菜单，防止提权或反锁超管。
         validateOperatorMenuUpdateAuthority(oldMenu, updateReqVO);
+        // 若当前节点仍有子菜单，禁止将其改为按钮类型，避免产生挂在按钮下的非法子树。
+        if (MenuTypeEnum.BUTTON.getType().equals(updateReqVO.getType())
+                && menuMapper.selectCountByParentId(updateReqVO.getId()) > 0) {
+            throw exception(ErrorCodeConstants.MENU_EXISTS_CHILDREN);
+        }
         // 校验父菜单存在
         validateParentMenu(updateReqVO.getParentId(), updateReqVO.getId());
         validateParentMenuType(updateReqVO.getParentId(), updateReqVO.getMenuType());
         // 校验菜单（自己）
         String normalizedName = StrUtil.trim(updateReqVO.getName());
         String normalizedComponentName = StrUtil.trim(updateReqVO.getComponentName());
-        validateMenuName(updateReqVO.getParentId(), normalizedName, updateReqVO.getId());
-        validateMenuComponentName(normalizedComponentName, updateReqVO.getId());
+        String normalizedPermission = StrUtil.trimToEmpty(updateReqVO.getPermission());
+        String normalizedMenuType = AdminPlatformTypeEnum.defaultType(updateReqVO.getMenuType());
+        validateMenuName(updateReqVO.getParentId(), normalizedName, updateReqVO.getId(), normalizedMenuType);
+        validateMenuComponentName(normalizedComponentName, updateReqVO.getId(), normalizedMenuType);
 
         // 更新到数据库
         MenuDO updateObj = BeanUtils.toBean(updateReqVO, MenuDO.class);
         updateObj.setName(normalizedName);
         updateObj.setComponentName(normalizedComponentName);
+        updateObj.setPermission(normalizedPermission);
         initMenuProperty(updateObj);
         menuMapper.updateById(updateObj);
     }
@@ -149,6 +164,7 @@ public class MenuServiceImpl implements MenuService {
         if (isOperatorSuperAdmin()) {
             return;
         }
+        validateOperatorMenuPlatform(oldMenu.getMenuType());
         if (!AdminPlatformTypeEnum.isSame(oldMenu.getMenuType(), updateReqVO.getMenuType())) {
             throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
         }
@@ -273,7 +289,7 @@ public class MenuServiceImpl implements MenuService {
     }
 
     /**
-     * 校验非超管操作员自身角色确实持有目标菜单编号，覆盖 permission 为空串的目录与页面节点。
+     * 校验非超管操作员自身启用的同平台角色确实持有目标菜单编号，覆盖 permission 为空串的目录与页面节点。
      */
     private void validateOperatorOwnsMenu(Long operatorId, MenuDO menu) {
         if (menu == null || menu.getId() == null) {
@@ -281,6 +297,20 @@ public class MenuServiceImpl implements MenuService {
         }
         PermissionService permissionService = getPermissionService();
         Set<Long> roleIds = permissionService.getUserRoleIdListByUserIdFromCache(operatorId);
+        if (CollUtil.isEmpty(roleIds)) {
+            throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
+        }
+        RoleService roleService = roleServiceProvider != null ? roleServiceProvider.getIfAvailable() : null;
+        if (roleService != null) {
+            String targetMenuType = AdminPlatformTypeEnum.defaultType(menu.getMenuType());
+            Set<Long> effectiveRoleIds = com.basicframework.framework.common.util.collection.CollectionUtils.convertSet(
+                    roleService.getRoleListFromCache(roleIds).stream()
+                            .filter(role -> CommonStatusEnum.ENABLE.getStatus().equals(role.getStatus()))
+                            .filter(role -> AdminPlatformTypeEnum.isSame(role.getRoleType(), targetMenuType))
+                            .toList(),
+                    com.basicframework.module.system.dal.dataobject.permission.RoleDO::getId);
+            roleIds = effectiveRoleIds;
+        }
         if (CollUtil.isEmpty(roleIds)) {
             throw exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED);
         }
@@ -543,7 +573,13 @@ public class MenuServiceImpl implements MenuService {
      */
     @VisibleForTesting
     void validateMenuName(Long parentId, String name, Long id) {
-        MenuDO menu = menuMapper.selectByParentIdAndName(parentId, name);
+        validateMenuName(parentId, name, id, null);
+    }
+
+    private void validateMenuName(Long parentId, String name, Long id, String menuType) {
+        MenuDO menu = StrUtil.isNotBlank(menuType)
+                ? menuMapper.selectByParentIdAndNameAndMenuType(parentId, name, menuType)
+                : menuMapper.selectByParentIdAndName(parentId, name);
         if (menu == null) {
             return;
         }
@@ -564,10 +600,16 @@ public class MenuServiceImpl implements MenuService {
      */
     @VisibleForTesting
     void validateMenuComponentName(String componentName, Long id) {
+        validateMenuComponentName(componentName, id, null);
+    }
+
+    private void validateMenuComponentName(String componentName, Long id, String menuType) {
         if (StrUtil.isBlank(componentName)) {
             return;
         }
-        MenuDO menu = menuMapper.selectByComponentName(componentName);
+        MenuDO menu = StrUtil.isNotBlank(menuType)
+                ? menuMapper.selectByComponentNameAndMenuType(componentName, menuType)
+                : menuMapper.selectByComponentName(componentName);
         if (menu == null) {
             return;
         }

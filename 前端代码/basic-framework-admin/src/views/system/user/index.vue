@@ -265,15 +265,16 @@ async function submitForm() {
   if (!valid) return;
   formSubmitting.value = true;
   try {
+    const isEdit = Boolean(form.id);
     const payload = {
       id: form.id,
       username: form.username.trim(),
       nickname: form.nickname.trim(),
       deptId: form.deptId,
-      mobile: form.mobile.trim() || undefined,
-      email: form.email.trim() || undefined,
+      mobile: isEdit ? form.mobile.trim() : form.mobile.trim() || undefined,
+      email: isEdit ? form.email.trim() : form.email.trim() || undefined,
       sex: form.sex,
-      remark: form.remark.trim() || undefined,
+      remark: isEdit ? form.remark.trim() : form.remark.trim() || undefined,
       password: '',
     };
     if (!form.id) {

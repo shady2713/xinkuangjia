@@ -24,6 +24,8 @@ import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.common.TemplateParserContext;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.SimpleEvaluationContext;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.lang.reflect.Method;
 
@@ -75,7 +77,16 @@ public class OperateLogAspect {
             reqDTO.setAction(resolveAction(operateLog, context));
             reqDTO.setExtra("{}");
             fillRequestFields(reqDTO);
-            operateLogApi.createOperateLogAsync(reqDTO);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        operateLogApi.createOperateLogAsync(reqDTO);
+                    }
+                });
+            } else {
+                operateLogApi.createOperateLogAsync(reqDTO);
+            }
         } catch (Exception ex) {
             log.error("[recordSafely][type({}) subType({}) bizId({}) 记录操作日志异常]",
                     operateLog.type(), operateLog.subType(), reqDTO.getBizId(), ex);

@@ -30,11 +30,11 @@ public class SecurityProperties {
     @NotEmpty(message = "Token Header 不能为空")
     private String tokenHeader = "Authorization";
     /**
-     * HTTP 请求时，访问令牌的请求参数；置空或全空白字符串时可完全禁用通过 URL 查询参数传递令牌。
+     * HTTP 请求时，访问令牌的请求参数；默认置空以禁用通过 URL 查询参数传递令牌（遵循 RFC 6750 §2.3）。
      *
-     * 初始目的：解决 WebSocket 无法通过 header 传参，只能通过 token 参数拼接。
+     * 仅在确需 WebSocket 等无法通过 Header 传参的场景下按需显式配置。
      */
-    private String tokenParameter = "token";
+    private String tokenParameter = "";
 
     /**
      * 免登录的 URL 列表

@@ -51,7 +51,7 @@ final class FootgunRules {
 
     /** 匹配试图通过 {@code @PreAuthorize} 放行全部请求的绕过表达式。 */
     private static final Pattern PRE_AUTHORIZE_BYPASS_PATTERN = Pattern.compile(
-            "(?is).*\\bpermitAll\\s*\\(.*|^\\s*true\\s*$");
+            "(?is).*\\b(?:permitAll|isAnonymous)\\s*\\(.*|^\\s*\\(?\\s*(?:true|!\\s*false|1\\s*==\\s*1)\\s*\\)?\\s*$");
 
     /** 跨模块严禁直接访问的对方模块内部包名段。 */
     private static final Set<String> MODULE_INTERNAL_SEGMENTS = Set.of(

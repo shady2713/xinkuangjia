@@ -457,7 +457,7 @@ onBeforeUnmount(() => {
             type="button"
             class="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-[#3f3f46] transition hover:bg-[#f4f4f5] hover:text-[#18181b] active:scale-95"
             title="刷新当前页"
-            @click="tabsStore.triggerRefresh()"
+            @click="tabsStore.triggerRefresh(typeof route.name === 'string' ? route.name : undefined)"
           >
             <RotateCw
               class="h-4 w-4"
@@ -619,7 +619,7 @@ onBeforeUnmount(() => {
         @close-right="handleCloseRight"
         @close-other="handleCloseOther"
         @close-all="handleCloseAll"
-        @refresh="tabsStore.triggerRefresh()"
+        @refresh="tabsStore.triggerRefresh(typeof route.name === 'string' ? route.name : undefined)"
         @toggle-maximize="contentMaximized = !contentMaximized"
       />
 
@@ -643,8 +643,8 @@ onBeforeUnmount(() => {
         <!-- 清理会话后，业务页停止挂载，避免导航期间以匿名状态发起请求。 -->
         <router-view v-if="sessionId" v-slot="{ Component }">
           <transition name="bf-fade-slide" appear mode="out-in">
-            <keep-alive :key="sessionId ?? undefined" :include="tabsStore.cachedNames">
-              <component :is="Component" :key="`${route.path}-${tabsStore.refreshKey}`" />
+            <keep-alive :key="sessionId ?? undefined" :include="tabsStore.cachedNames" :max="20">
+              <component :is="Component" v-if="tabsStore.viewVisible" :key="route.path" />
             </keep-alive>
           </transition>
         </router-view>

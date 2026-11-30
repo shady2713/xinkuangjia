@@ -41,6 +41,16 @@ public interface OAuth2RefreshTokenMapper extends BaseMapperX<OAuth2RefreshToken
     }
 
     /**
+     * 按刷新令牌无锁读取，用于在加锁前解析目标用户主键以遵循 system_users -> refresh_token 锁序。
+     *
+     * @param refreshToken 刷新令牌参数
+     * @return 查询结果
+     */
+    default OAuth2RefreshTokenDO selectByRefreshTokenNoLock(String refreshToken) {
+        return selectOne(OAuth2RefreshTokenDO::getRefreshToken, refreshToken);
+    }
+
+    /**
      * 按刷新令牌加行锁查询，串行化同一会话的并发令牌刷新，避免生成多个并存访问令牌。
      *
      * @param refreshToken 刷新令牌参数

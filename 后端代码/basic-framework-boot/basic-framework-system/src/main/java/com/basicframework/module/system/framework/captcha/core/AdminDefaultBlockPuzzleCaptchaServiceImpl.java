@@ -47,6 +47,20 @@ public class AdminDefaultBlockPuzzleCaptchaServiceImpl extends BlockPuzzleCaptch
         return CAPTCHA_TYPE;
     }
 
+    private static final String GET_RATE_LIMIT_PREFIX = "RUNNING:LIMIT:ADMIN_GET:";
+    private static final long GET_RATE_LIMIT_WINDOW_SECONDS = 60L;
+    private static final long GET_RATE_LIMIT_MAX_PER_MINUTE = 60L;
+
+    /**
+     * 供同模块原子核验包装器读取 aj-captcha 二次校验 Redis 键格式。
+     *
+     * @param captchaVerification 二次校验票据
+     * @return Redis 键名
+     */
+    public static String secondCaptchaKey(String captchaVerification) {
+        return String.format(REDIS_SECOND_CAPTCHA_KEY, captchaVerification);
+    }
+
     /**
      * 获取目标数据。
      *
@@ -55,6 +69,23 @@ public class AdminDefaultBlockPuzzleCaptchaServiceImpl extends BlockPuzzleCaptch
      */
     @Override
     public ResponseModel get(CaptchaVO captchaVO) {
+        if (captchaVO == null) {
+            return RepCodeEnum.NULL_ERROR.parseError("captchaVO");
+        }
+        String clientUid = getValidateClientId(captchaVO);
+        if (StrUtil.isNotBlank(clientUid)) {
+            var cache = com.anji.captcha.service.impl.CaptchaServiceFactory.getCache(cacheType);
+            if (cache != null) {
+                String limitKey = GET_RATE_LIMIT_PREFIX + clientUid;
+                Long count = cache.increment(limitKey, 1L);
+                if (count != null && count == 1L) {
+                    cache.set(limitKey, "1", GET_RATE_LIMIT_WINDOW_SECONDS);
+                }
+                if (count != null && count > GET_RATE_LIMIT_MAX_PER_MINUTE) {
+                    return ResponseModel.errorMsg(RepCodeEnum.API_REQ_LIMIT_GET_ERROR);
+                }
+            }
+        }
         BufferedImage originalImage = randomImage(ORIGINAL_IMAGES);
         if (originalImage == null) {
             log.error("管理平台滑块验证码默认底图未初始化成功，请检查 aj-captcha 依赖资源");
@@ -75,6 +106,34 @@ public class AdminDefaultBlockPuzzleCaptchaServiceImpl extends BlockPuzzleCaptch
             return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_ERROR);
         }
         return ResponseModel.successData(result);
+    }
+
+    @Override
+    public ResponseModel check(CaptchaVO captchaVO) {
+        if (captchaVO != null && StrUtil.isNotBlank(captchaVO.getToken())) {
+            var cache = com.anji.captcha.service.impl.CaptchaServiceFactory.getCache(cacheType);
+            if (cache instanceof RedisCaptchaServiceImpl redisCache
+                    && !redisCache.tryClaimToken("captcha:check:once:" + captchaVO.getToken(), EXPIRESIN_SECONDS)) {
+                return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
+            }
+        }
+        return super.check(captchaVO);
+    }
+
+    @Override
+    public ResponseModel verification(CaptchaVO captchaVO) {
+        if (captchaVO == null || StrUtil.isBlank(captchaVO.getCaptchaVerification())) {
+            return RepCodeEnum.NULL_ERROR.parseError("captchaVerification");
+        }
+        var cache = com.anji.captcha.service.impl.CaptchaServiceFactory.getCache(cacheType);
+        if (cache instanceof RedisCaptchaServiceImpl redisCache) {
+            String secondKey = secondCaptchaKey(captchaVO.getCaptchaVerification());
+            if (StrUtil.isBlank(redisCache.getAndDelete(secondKey))) {
+                return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
+            }
+            return ResponseModel.success();
+        }
+        return super.verification(captchaVO);
     }
 
     /**

@@ -68,17 +68,17 @@ public class OperateLogCreateReqDTO {
     /**
      * 请求地址
      */
-    @NotEmpty(message = "请求地址不能为空")
+    @NotNull(message = "请求地址不能为空")
     private String requestUrl;
     /**
      * 用户 IP
      */
-    @NotEmpty(message = "用户 IP 不能为空")
+    @NotNull(message = "用户 IP 不能为空")
     private String userIp;
     /**
      * 浏览器 UA
      */
-    @NotEmpty(message = "浏览器 UA 不能为空")
+    @NotNull(message = "浏览器 UA 不能为空")
     private String userAgent;
 
 }

@@ -89,6 +89,7 @@ class OAuth2TokenServiceImplTest {
                 securityProperties);
         lenient().when(oauth2ClientService.getSystemClient()).thenReturn(buildSystemClient());
         lenient().when(adminUserService.getUser(anyLong())).thenReturn(buildAdminUser());
+        lenient().when(adminUserService.lockAndGetUser(anyLong())).thenReturn(buildAdminUser());
     }
 
     /** 验证内部会话客户端签发令牌时写入活动标记，且不查持久化客户端。 */
@@ -98,6 +99,7 @@ class OAuth2TokenServiceImplTest {
                 OAuth2ClientConstants.CLIENT_ID_SYSTEM, null);
 
         assertThat(accessToken.getClientId()).isEqualTo(OAuth2ClientConstants.CLIENT_ID_SYSTEM);
+        verify(adminUserService).lockAndGetUser(USER_ID);
         verify(oauth2AccessTokenRedisDAO).setActive(eq(accessToken.getAccessToken()),
                 eq(Duration.ofMinutes(30)));
         verify(oauth2ClientService, never()).validOAuthClientFromCache(anyString());
@@ -165,7 +167,7 @@ class OAuth2TokenServiceImplTest {
     void refreshAccessTokenRejectsLegacyDefaultClientToken() {
         OAuth2RefreshTokenDO refreshToken = buildRefreshToken("legacy-refresh-token");
         refreshToken.setClientId(OAuth2ClientConstants.CLIENT_ID_LEGACY_DEFAULT);
-        when(oauth2RefreshTokenMapper.selectByRefreshToken("legacy-refresh-token"))
+        when(oauth2RefreshTokenMapper.selectByRefreshTokenNoLock("legacy-refresh-token"))
                 .thenReturn(refreshToken);
 
         assertThatThrownBy(() -> tokenService.refreshAccessToken("legacy-refresh-token",
@@ -187,8 +189,9 @@ class OAuth2TokenServiceImplTest {
     /** 验证空闲会话不能通过刷新令牌续期，旧访问令牌也不会被删除。 */
     @Test
     void refreshAccessTokenRejectsIdleSession() {
-        when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token"))
-                .thenReturn(buildRefreshToken("refresh-token"));
+        OAuth2RefreshTokenDO refreshToken = buildRefreshToken("refresh-token");
+        when(oauth2RefreshTokenMapper.selectByRefreshTokenNoLock("refresh-token")).thenReturn(refreshToken);
+        when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token")).thenReturn(refreshToken);
         when(oauth2AccessTokenMapper.selectListByRefreshToken("refresh-token"))
                 .thenReturn(List.of(buildAccessToken("old-access-token")));
         when(oauth2AccessTokenRedisDAO.isActive("old-access-token")).thenReturn(false);
@@ -203,8 +206,9 @@ class OAuth2TokenServiceImplTest {
     /** 验证活跃会话刷新成功后签发新令牌并写入活动标记。 */
     @Test
     void refreshAccessTokenIssuesNewTokenForActiveSession() {
-        when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token"))
-                .thenReturn(buildRefreshToken("refresh-token"));
+        OAuth2RefreshTokenDO refreshToken = buildRefreshToken("refresh-token");
+        when(oauth2RefreshTokenMapper.selectByRefreshTokenNoLock("refresh-token")).thenReturn(refreshToken);
+        when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token")).thenReturn(refreshToken);
         when(oauth2AccessTokenMapper.selectListByRefreshToken("refresh-token"))
                 .thenReturn(List.of(buildAccessToken("old-access-token")));
         when(oauth2AccessTokenRedisDAO.isActive("old-access-token")).thenReturn(true);
@@ -213,13 +217,14 @@ class OAuth2TokenServiceImplTest {
                 OAuth2ClientConstants.CLIENT_ID_SYSTEM);
 
         assertThat(newToken.getClientId()).isEqualTo(OAuth2ClientConstants.CLIENT_ID_SYSTEM);
+        verify(adminUserService).lockAndGetUser(USER_ID);
         verify(oauth2AccessTokenMapper).deleteByIds(any());
         verify(oauth2AccessTokenRedisDAO).deleteList(any());
         verify(oauth2AccessTokenRedisDAO).setActive(eq(newToken.getAccessToken()),
                 eq(Duration.ofMinutes(30)));
     }
 
-    /** 验证按用户吊销时删除访问令牌、刷新令牌、令牌缓存和活动标记。 */
+    /** 验证按用户吊销时先锁用户行，再删除访问令牌、刷新令牌、令牌缓存和活动标记。 */
     @Test
     void removeAccessTokenByUserRevokesAllTokens() {
         when(oauth2AccessTokenMapper.selectListByUserIdAndUserType(USER_ID, 2))
@@ -227,6 +232,7 @@ class OAuth2TokenServiceImplTest {
 
         tokenService.removeAccessToken(USER_ID, 2);
 
+        verify(adminUserService).lockAndGetUser(USER_ID);
         verify(oauth2AccessTokenMapper).deleteByIds(any());
         verify(oauth2AccessTokenRedisDAO).deleteList(any());
         verify(oauth2RefreshTokenMapper).deleteByUserIdAndUserType(USER_ID, 2);
@@ -261,6 +267,7 @@ class OAuth2TokenServiceImplTest {
     @Test
     void refreshAccessTokenRejectsDisabledAdminUserAndDeletesRefreshToken() {
         OAuth2RefreshTokenDO refreshToken = buildRefreshToken("refresh-token");
+        when(oauth2RefreshTokenMapper.selectByRefreshTokenNoLock("refresh-token")).thenReturn(refreshToken);
         when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token")).thenReturn(refreshToken);
         when(oauth2AccessTokenMapper.selectListByRefreshToken("refresh-token"))
                 .thenReturn(List.of(buildAccessToken("old-access-token")));
@@ -268,7 +275,7 @@ class OAuth2TokenServiceImplTest {
 
         AdminUserDO disabledUser = buildAdminUser();
         disabledUser.setStatus(CommonStatusEnum.DISABLE.getStatus());
-        when(adminUserService.getUser(USER_ID)).thenReturn(disabledUser);
+        when(adminUserService.lockAndGetUser(USER_ID)).thenReturn(disabledUser);
 
         assertThatThrownBy(() -> tokenService.refreshAccessToken(
                 "refresh-token", OAuth2ClientConstants.CLIENT_ID_SYSTEM))
@@ -282,11 +289,12 @@ class OAuth2TokenServiceImplTest {
     @Test
     void refreshAccessTokenRejectsDeletedAdminUserAndDeletesRefreshToken() {
         OAuth2RefreshTokenDO refreshToken = buildRefreshToken("refresh-token");
+        when(oauth2RefreshTokenMapper.selectByRefreshTokenNoLock("refresh-token")).thenReturn(refreshToken);
         when(oauth2RefreshTokenMapper.selectByRefreshToken("refresh-token")).thenReturn(refreshToken);
         when(oauth2AccessTokenMapper.selectListByRefreshToken("refresh-token"))
                 .thenReturn(List.of(buildAccessToken("old-access-token")));
         when(oauth2AccessTokenRedisDAO.isActive("old-access-token")).thenReturn(true);
-        when(adminUserService.getUser(USER_ID)).thenReturn(null);
+        when(adminUserService.lockAndGetUser(USER_ID)).thenReturn(null);
 
         assertThatThrownBy(() -> tokenService.refreshAccessToken(
                 "refresh-token", OAuth2ClientConstants.CLIENT_ID_SYSTEM))
@@ -299,7 +307,7 @@ class OAuth2TokenServiceImplTest {
     /** 验证签发访问令牌时若用户已被删除，统一返回 401 而非空指针异常。 */
     @Test
     void createAccessTokenRejectsDeletedAdminUserWithoutNpe() {
-        when(adminUserService.getUser(USER_ID)).thenReturn(null);
+        when(adminUserService.lockAndGetUser(USER_ID)).thenReturn(null);
 
         assertThatThrownBy(() -> tokenService.createAccessToken(
                 USER_ID, 2, OAuth2ClientConstants.CLIENT_ID_SYSTEM, null))

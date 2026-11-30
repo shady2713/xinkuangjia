@@ -59,6 +59,13 @@ public class UserProfileUpdateReqVO {
     private String avatar;
 
     /**
+     * 当前密码（SM2 密文）；仅当修改绑定手机号时必填，用于防止会话窃取后直接改绑短信找回手机号。
+     */
+    @Schema(description = "当前密码（SM2 密文，修改绑定手机号时必填）", example = "")
+    @Size(max = 1024, message = "当前密码密文长度不能超过 1024 个字符")
+    private String currentPassword;
+
+    /**
      * 局部更新（如仅更新头像）允许不传昵称，但传了昵称时不可为空白串。
      */
     @AssertTrue(message = "用户昵称不能为空")

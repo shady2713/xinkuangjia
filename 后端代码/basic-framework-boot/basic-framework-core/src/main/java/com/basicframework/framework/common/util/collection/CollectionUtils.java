@@ -211,7 +211,7 @@ public class CollectionUtils {
      */
     public static <T, K, V> Map<K, V> convertMap(Collection<T> from, Function<T, K> keyFunc, Function<T, V> valueFunc, BinaryOperator<V> mergeFunction, Supplier<? extends Map<K, V>> supplier) {
         if (CollUtil.isEmpty(from)) {
-            return new HashMap<>();
+            return supplier.get();
         }
         return from.stream().collect(Collectors.toMap(keyFunc, valueFunc, mergeFunction, supplier));
     }

@@ -560,3 +560,78 @@ describe('multi-tab concurrent refresh prioritization', () => {
     expect(getAccessToken()).toBe('our-fresh-access');
   });
 });
+
+describe('business error code reactions and single-tab refresh', () => {
+  beforeEach(() => {
+    clearTokens();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearTokens();
+  });
+
+  it('dispatches bf:sm2-key-invalid event on SM2 decrypt error code 1002000018', async () => {
+    const spy = vi.fn();
+    window.addEventListener('bf:sm2-key-invalid', spy);
+    try {
+      await expect(
+        request.post('/system/auth/login', {}, {
+          adapter: async (config) => ({
+            data: { code: 1_002_000_018, data: null, msg: '密文无效' },
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            config,
+          }),
+        }),
+      ).rejects.toThrow('密文无效');
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('bf:sm2-key-invalid', spy);
+    }
+  });
+
+  it('syncs passwordChangeRequired and redirects to /profile/change-password on 1002003013', async () => {
+    setLoginTokens('active-access', 'active-refresh', false);
+    const replaceSpy = vi.spyOn(window.location, 'replace').mockImplementation(() => {});
+    try {
+      await expect(
+        request.get('/system/user/page', {
+          adapter: async (config) => ({
+            data: { code: 1_002_003_013, data: null, msg: '请先修改密码' },
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            config,
+          }),
+        }),
+      ).rejects.toThrow('请先修改密码');
+      expect(isPasswordChangeRequired()).toBe(true);
+      expect(replaceSpy).toHaveBeenCalledWith(expect.stringMatching(/\/profile\/change-password$/));
+    } finally {
+      replaceSpy.mockRestore();
+    }
+  });
+
+  it('refreshes only the target tab component in cachedNames without evicting other tabs', async () => {
+    const { useTabsStore } = await import('@/stores/tabs');
+    const tabs = useTabsStore(createPinia());
+    tabs.addTab({
+      path: '/system/user',
+      name: 'SystemUser',
+      meta: { title: '用户管理', keepAlive: true },
+    } as never);
+    expect(tabs.viewVisible).toBe(true);
+    expect(tabs.cachedNames).toEqual(['DashboardView', 'SystemUser']);
+
+    tabs.triggerRefresh('SystemUser');
+    expect(tabs.viewVisible).toBe(false);
+    expect(tabs.cachedNames).toEqual(['DashboardView']);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(tabs.viewVisible).toBe(true);
+    expect(tabs.cachedNames).toEqual(['DashboardView', 'SystemUser']);
+  });
+});
+

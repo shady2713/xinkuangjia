@@ -132,4 +132,37 @@ class LocalFileClientTest {
         assertThrows(IllegalArgumentException.class,
                 () -> client.upload("bad".getBytes(StandardCharsets.UTF_8), "../escape.txt", "text/plain"));
     }
+
+    @Test
+    void rejectsSymlinkInsideBasePath() throws Exception {
+        Path outside = tempDir.resolve("outside-secret");
+        java.nio.file.Files.createDirectories(outside);
+        java.nio.file.Files.writeString(outside.resolve("secret.txt"), "top-secret");
+
+        Path base = tempDir.resolve("uploads");
+        java.nio.file.Files.createDirectories(base);
+        java.nio.file.Files.createSymbolicLink(base.resolve("linkdir"), outside);
+
+        LocalFileClientConfig config = new LocalFileClientConfig();
+        config.setBasePath(base.toString());
+        LocalFileClient client = new LocalFileClient(1L, config);
+        client.init();
+
+        assertThrows(IllegalArgumentException.class, () -> client.getContent("linkdir/secret.txt"));
+        assertThrows(IllegalArgumentException.class,
+                () -> client.upload("overwrite".getBytes(StandardCharsets.UTF_8), "linkdir/pwn.txt", "text/plain"));
+    }
+
+    @Test
+    void fileTypeUtilsRejectsSpoofedExtensionAndHtmlPayload() {
+        byte[] htmlBytes = "<html><script>alert(1)</script></html>".getBytes(StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assertions.assertFalse(
+                com.basicframework.module.infra.framework.file.core.utils.FileTypeUtils.isAllowedUploadType(
+                        htmlBytes, "avatar.png"));
+
+        byte[] plainBytes = "not-a-real-pdf".getBytes(StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assertions.assertFalse(
+                com.basicframework.module.infra.framework.file.core.utils.FileTypeUtils.isAllowedUploadType(
+                        plainBytes, "fake.pdf"));
+    }
 }

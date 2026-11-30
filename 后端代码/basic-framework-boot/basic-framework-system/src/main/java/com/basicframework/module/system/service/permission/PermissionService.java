@@ -44,6 +44,23 @@ public interface PermissionService {
      */
     boolean hasAnyRoles(Long userId, String... roles);
 
+    /**
+     * 获取管理用户的所属平台类型；用户不存在时返回 {@code null}。
+     *
+     * @param userId 用户编号
+     * @return 平台类型
+     */
+    String getAdminPlatformType(Long userId);
+
+    /**
+     * 判断操作者是否有权访问或管理指定创建人归属的资源（满足同平台、部门数据权限及超管保护边界）。
+     *
+     * @param operatorId 操作者用户编号
+     * @param creator 资源创建人标识
+     * @return 有权管理返回 true
+     */
+    boolean canManageCreatorResource(Long operatorId, String creator);
+
     // ========== 角色-菜单关系 ==========
 
     /**

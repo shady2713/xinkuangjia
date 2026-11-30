@@ -1,6 +1,7 @@
 package com.basicframework.module.system.controller.admin.logger.vo.operatelog;
 
 import com.basicframework.framework.excel.core.annotations.DictFormat;
+import com.basicframework.framework.excel.core.convert.DictConvert;
 import cn.idev.excel.annotation.ExcelIgnoreUnannotated;
 import cn.idev.excel.annotation.ExcelProperty;
 import com.basicframework.module.system.enums.DictTypeConstants;
@@ -49,7 +50,7 @@ public class OperateLogRespVO {
      * 用户类型。
      */
     @Schema(description = "用户类型", requiredMode = Schema.RequiredMode.REQUIRED, example = "1", implementation = Integer.class)
-    @ExcelProperty("用户类型")
+    @ExcelProperty(value = "用户类型", converter = DictConvert.class)
     @DictFormat(DictTypeConstants.USER_TYPE)
     private Integer userType;
 
