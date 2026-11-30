@@ -16,11 +16,17 @@ import {
 
 import type { MenuRouteItem } from '@/api/auth';
 import { getAppConfig } from '@/config/app';
-import { useAppStore } from '@/stores/app';
 import { useDictStore } from '@/stores/dict';
 import { useTabsStore } from '@/stores/tabs';
 import { useUserStore } from '@/stores/user';
-import { getAccessToken, getSessionId, isSessionFromStorage, loginPlatformQuery, loginSession } from '@/utils/token';
+import {
+  getAccessToken,
+  getSessionId,
+  isSessionFromStorage,
+  type LoginPlatform,
+  loginPlatformQuery,
+  loginSession,
+} from '@/utils/token';
 
 NProgress.configure({ showSpinner: false });
 
@@ -116,7 +122,6 @@ export function clearDynamicRoutes(): void {
 }
 
 export function syncSessionRoutes(pinia: Pinia): void {
-  const app = useAppStore(pinia);
   const tabs = useTabsStore(pinia);
   const dict = useDictStore(pinia);
   watch(loginSession, (current, previous) => {
@@ -125,7 +130,8 @@ export function syncSessionRoutes(pinia: Pinia): void {
     // Capture before resets: a local fresh login is left to LoginView; storage-driven ones redirect.
     const fromStorage = isSessionFromStorage();
     clearDynamicRoutes();
-    app.resetLockScreen();
+    // The screen lock is derived from a marker bound to the login ID: a new login is never
+    // locked by a stale marker, and another login's marker is never cleared here.
     tabs.reset();
     dict.reset();
     // Local sign-in and sign-out actions navigate after their own request completes.
@@ -141,10 +147,13 @@ export function syncSessionRoutes(pinia: Pinia): void {
   }, { flush: 'sync' });
 }
 
-/** 结束当前登录的操作成功后，返回该会话的平台入口。 */
-export async function returnToLoginAfter(operation: () => Promise<boolean>): Promise<boolean> {
+/** 结束当前登录的操作成功后，返回该会话的平台入口（旧记录无平台时使用调用方提供的兜底平台）。 */
+export async function returnToLoginAfter(
+  operation: () => Promise<boolean>,
+  fallbackPlatform?: LoginPlatform,
+): Promise<boolean> {
   if (!getSessionId()) return false;
-  const query = loginPlatformQuery(loginSession.value.platform);
+  const query = loginPlatformQuery(loginSession.value.platform ?? fallbackPlatform);
   if (!(await operation()) || getSessionId()) return false;
   await router.replace({ path: '/login', query });
   return true;

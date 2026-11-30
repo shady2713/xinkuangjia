@@ -4,7 +4,7 @@
 import type { OpenApiSchemas } from '@/api/generated/api-types';
 import type { LoginPlatform } from '@/utils/token';
 
-import { rawHttp, request } from '@/api/request';
+import { type CommonResult, rawHttp, request } from '@/api/request';
 
 export type LoginReq = Omit<OpenApiSchemas.AuthLoginReqVO, 'captchaVerification'> & {
   captchaVerification?: string;
@@ -20,11 +20,20 @@ export type SmsSendReq = Omit<OpenApiSchemas.AuthSmsSendReqVO, 'captchaVerificat
 export type SmsLoginReq = OpenApiSchemas.AuthSmsLoginReqVO;
 export type ResetPasswordReq = OpenApiSchemas.AuthResetPasswordReqVO;
 
+function passwordLoginPath(platform: LoginPlatform): string {
+  return platform === 'business' ? '/system/auth/login' : '/system/auth/super-admin-login';
+}
+
 export function loginApi(data: LoginReq, platform: LoginPlatform = 'super') {
-  return request.post<LoginResp>(
-    platform === 'business' ? '/system/auth/login' : '/system/auth/super-admin-login',
-    data,
-  );
+  return request.post<LoginResp>(passwordLoginPath(platform), data);
+}
+
+/**
+ * Same password login endpoint, sent outside the session-bound transport (no bearer, no
+ * 401 refresh/retry, response always returned) so the caller decides what to do with issued tokens.
+ */
+export function verifyPasswordLoginApi(data: LoginReq, platform: LoginPlatform) {
+  return rawHttp.post<CommonResult<LoginResp>>(passwordLoginPath(platform), data);
 }
 
 export function logoutApi(accessToken: string) {
