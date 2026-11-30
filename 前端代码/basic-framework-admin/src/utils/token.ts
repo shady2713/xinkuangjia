@@ -4,8 +4,14 @@
 import { computed, shallowRef } from 'vue';
 
 const SESSION_KEY = 'bf_session';
-/** Screen-lock marker: holds only the opaque login ID it locks; any other value is ignored. */
-const LOCK_KEY = 'bf_lock';
+/**
+ * Screen-lock markers are scoped per login: `bf_lock:<sessionId>` holds only that same opaque ID
+ * (never a credential); any other value is ignored. Each login only ever writes or removes its own
+ * key, so an old tab dropping its marker cannot race a new login's marker on a shared key.
+ */
+const LOCK_KEY_PREFIX = 'bf_lock:';
+/** Pre-scoping single global marker; migrated once at load, never written. */
+const LEGACY_LOCK_KEY = 'bf_lock';
 const LEGACY_ACCESS_KEY = 'bf_access_token';
 const LEGACY_REFRESH_KEY = 'bf_refresh_token';
 const LEGACY_PASSWORD_CHANGE_KEY = 'bf_password_change_required';
@@ -122,7 +128,10 @@ function applySession(next: SessionSnapshot, fromStorage = false): void {
     current.loginPlatform !== next.loginPlatform
   ) {
     sessionFromStorage = fromStorage;
+    const idChanged = current.sessionId !== next.sessionId;
     session.value = next;
+    // The lock state is per login: re-read the marker of whichever login is now current.
+    if (idChanged) syncLockMarker();
   }
 }
 
@@ -143,28 +152,54 @@ function persistSession(next: SessionSnapshot): void {
   applySession(next);
 }
 
-function readLockMarker(): string | null {
+function lockKeyFor(id: string): string {
+  return LOCK_KEY_PREFIX + id;
+}
+
+/** Returns `id` only while that login's own marker is present and well-formed. */
+function readLockMarker(id: string | null): string | null {
+  if (!id) return null;
   try {
-    return localStorage.getItem(LOCK_KEY) || null;
+    return localStorage.getItem(lockKeyFor(id)) === id ? id : null;
   } catch {
     return null;
   }
 }
 
-/** Last lock marker read from storage; only meaningful when it equals the current login ID. */
-const lockMarker = shallowRef<string | null>(readLockMarker());
+/**
+ * One-time upgrade of the old global marker: it is carried over only when it names the persisted
+ * current login, otherwise it is stale and simply dropped. Lock state only; auth storage untouched.
+ */
+function migrateLegacyLockMarker(): void {
+  try {
+    const legacy = localStorage.getItem(LEGACY_LOCK_KEY);
+    if (legacy === null) return;
+    const currentId = session.value.sessionId;
+    if (legacy && currentId === legacy) {
+      localStorage.setItem(lockKeyFor(legacy), legacy);
+    }
+    localStorage.removeItem(LEGACY_LOCK_KEY);
+  } catch {
+    // storage unavailable: nothing to migrate
+  }
+}
+
+migrateLegacyLockMarker();
+
+/** Login ID whose own marker was last read as present; null when the current login is unlocked. */
+const lockMarker = shallowRef<string | null>(readLockMarker(session.value.sessionId));
 
 function syncLockMarker(): void {
-  const next = readLockMarker();
+  const next = readLockMarker(session.value.sessionId);
   if (lockMarker.value !== next) {
     lockMarker.value = next;
   }
 }
 
-/** Compare-and-delete: drops the marker only while it still names the given login. */
+/** Drops only the given login's own key; no read-then-delete on a key shared with other logins. */
 function removeLockMarkerFor(id: string | null): void {
-  if (id && readLockMarker() === id) {
-    localStorage.removeItem(LOCK_KEY);
+  if (id) {
+    localStorage.removeItem(lockKeyFor(id));
   }
   syncLockMarker();
 }
@@ -172,13 +207,13 @@ function removeLockMarkerFor(id: string | null): void {
 /**
  * Read-only sync from other tabs; never writes storage. key=null means storage was cleared.
  * Session and lock marker are re-read independently, so event ordering does not matter:
- * the lock state is always derived from both current values.
+ * the lock state is always derived from the current login's own marker.
  */
 window.addEventListener('storage', (event: StorageEvent) => {
   if (event.storageArea !== null && event.storageArea !== localStorage) {
     return;
   }
-  if (event.key === null || event.key === LOCK_KEY) {
+  if (event.key === null || event.key.startsWith(LOCK_KEY_PREFIX)) {
     syncLockMarker();
   }
   if (event.key === null || event.key === SESSION_KEY || LEGACY_KEYS.includes(event.key)) {
@@ -239,7 +274,7 @@ export function lockSession(expectedSessionId: string): boolean {
   if (persistedId !== currentId) {
     persistSession({ ...session.value });
   }
-  localStorage.setItem(LOCK_KEY, currentId);
+  localStorage.setItem(lockKeyFor(currentId), currentId);
   syncLockMarker();
   return true;
 }

@@ -21,7 +21,10 @@ SM2_MODULE = "/src/utils/sm2.ts"
 PLATFORM_DENIED = 1_002_000_015
 FILE_DENIED = 1_001_003_008
 SIGNING_UNSUPPORTED = 1_001_003_010
-EXPECTED_STEPS = 19
+EXPECTED_STEPS = 25
+LOCKED = "屏幕已锁定"
+LOCKS_JS = """() => Object.fromEntries(Object.keys(localStorage)
+  .filter((k) => k === 'bf_lock' || k.startsWith('bf_lock:')).map((k) => [k, localStorage.getItem(k)]))"""
 SM2_JS = "async ([m, ...ps]) => { const s = await import(m); return Promise.all(ps.map((x) => s.encryptPassword(x))); }"
 REFRESH_JS = "async () => { const m = await import('/src/api/request.ts'); await m.request.get('/system/auth/get-permission-info'); }"
 SESSION_JS = """f => { const v = localStorage.getItem('bf_session'); if (v === null) return null;
@@ -66,6 +69,26 @@ def peer_synced(page, peer):
     check(peer.evaluate(TOKENS_JS) == want, "peer tab session not synced")
     check(peer.evaluate("() => window.__smokePeer === 1"), "peer tab reloaded")
     return want
+
+
+def assert_locked(page):
+    """Lock overlay shown and every protected layout part (menu, header, tabs, page) unmounted."""
+    page.get_by_role("dialog", name=LOCKED).wait_for(state="visible")
+    for loc in (page.get_by_label("用户菜单"), page.get_by_role("navigation", name="面包屑导航"),
+                page.get_by_title("刷新当前页"), page.get_by_role("menuitem", name="概览"),
+                page.get_by_role("tab")):
+        check(loc.count() == 0, "protected content rendered while locked")
+
+
+def assert_unlocked(page):
+    page.get_by_role("dialog", name=LOCKED).wait_for(state="detached")
+    page.get_by_label("用户菜单").wait_for(state="visible")
+
+
+def lock_via_menu(page):
+    page.get_by_label("用户菜单").click()
+    page.get_by_role("menuitem", name="锁定屏幕").click()
+    page.get_by_role("button", name="锁定", exact=True).click()
 
 
 def call(req, method, path, token=None, **kw):
@@ -239,6 +262,65 @@ def run(p, browser, pwd, new_pwd):
         ok(login.value)
         page.wait_for_url("**/dashboard")
         check(store(page, "loginPlatform") == "business", "re-login did not restore the business session")
+    with step("business-lock-via-user-menu"):
+        sid = store(page, "sessionId")
+        check(sid is not None, "business session id missing")
+        own_lock = {f"bf_lock:{sid}": sid}
+        lock_via_menu(page)
+        assert_locked(page)
+        check(page.evaluate(LOCKS_JS) == own_lock, "lock marker not scoped to the current session")
+    with step("locked-blocks-background-and-shortcuts"):
+        page.keyboard.press("Alt+KeyQ")
+        page.keyboard.press("Alt+KeyL")
+        page.wait_for_timeout(300)
+        check(page.get_by_text("确定要退出当前登录账号吗？").count() == 0, "logout shortcut active while locked")
+        check(page.get_by_role("button", name="锁定", exact=True).count() == 0, "lock shortcut active while locked")
+        assert_locked(page)
+        check(store(page, "accessToken") is not None, "session dropped while locked")
+    with step("locked-token-refresh-keeps-lock"):
+        before = store(page, "accessToken")
+        ok(call(page.request, "POST", "/admin-api/system/auth/refresh-token", data={"refreshToken": store(page, "refreshToken")}))
+        page.evaluate(REFRESH_JS)
+        check(store(page, "accessToken") not in (None, before), "locked session token not refreshed")
+        check(store(page, "sessionId") == sid, "refresh replaced the session id")
+        assert_locked(page)
+        check(page.evaluate(LOCKS_JS) == own_lock, "refresh changed the lock marker")
+    with step("lock-survives-reload-and-new-page"):
+        page.reload()
+        assert_locked(page)
+        peer = ctx.new_page()
+        peer.goto("/profile")
+        assert_locked(peer)
+        check(store(peer, "sessionId") == sid, "new page joined a different session")
+        peer.evaluate("() => { window.__smokePeer = 1; }")
+    with step("unlock-with-current-password-unlocks-peer"):
+        page.get_by_role("button", name="点击解锁").click()
+        page.get_by_label("当前账号登录密码").fill(new_pwd)
+        with page.expect_response("**/admin-api/system/auth/login") as login:
+            page.get_by_role("button", name="进入系统").click()
+        ok(login.value)
+        assert_unlocked(page)
+        check(store(page, "sessionId") == sid, "unlock replaced the session id")
+        check(page.evaluate(LOCKS_JS) == {}, "lock marker kept after unlock")
+        peer_synced(page, peer)
+        assert_unlocked(peer)
+    with step("relock-then-logout-from-lock-screen"):
+        lock_via_menu(page)
+        assert_locked(page)
+        assert_locked(peer)
+        before = store(page, "accessToken")
+        page.get_by_role("button", name="点击解锁").click()
+        with page.expect_response("**/admin-api/system/auth/logout") as out:
+            page.get_by_role("button", name="退出当前账号并返回登录页").click()
+        ok(out.value)
+        page.wait_for_url(lambda u: urlparse(u).path.endswith("/login"))
+        page.locator('input[type=radio][value=business]:checked').wait_for(state="attached")
+        check(store(page, "accessToken") is None and page.evaluate(LOCKS_JS) == {},
+              "logout kept the session or its lock marker")
+        check(peer_synced(page, peer) == [None, None, False], "peer tab kept the logged-out session")
+        peer.wait_for_url(lambda u: urlparse(u).path.endswith("/login"))
+        check(peer.get_by_role("dialog", name=LOCKED).count() == 0, "peer still locked after logout")
+        denied(call(page.request, "GET", "/admin-api/system/auth/get-permission-info", before), {401})
     ctx.close()
 
 

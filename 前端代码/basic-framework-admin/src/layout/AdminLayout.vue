@@ -565,6 +565,7 @@ onBeforeUnmount(() => {
             <div
               class="ml-1 mr-1.5 flex cursor-pointer items-center justify-center rounded-full p-1 transition hover:bg-[#f4f4f5]"
               :title="displayName"
+              aria-label="用户菜单"
             >
               <div class="relative inline-flex">
                 <el-avatar
