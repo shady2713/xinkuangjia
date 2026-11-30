@@ -33,7 +33,12 @@ Role CRUD change example: [role change task card](需求卡/role-platform.md).
 
 1. **数据库表**：新增表须同时交付两部分：
    - **(a) 基线**：在 `数据库文件/basic_framework.sql` 增加建表 DDL（逻辑删除唯一索引须包含 `deleted_tag` 列）及 `system_menu` / `system_role_menu` 菜单权限行。同时审查 `scripts/runtime/bootstrap-empty-schema.sh` 的 14 表约定（剔除的 `DROP TABLE` 行数）与各文档中的"14 张表"表述。
-   - **(b) 迁移**：为已有 schema 单独提供按序编号、经过演练测试的迁移脚本。不得对已有库执行引导脚本或基线 SQL。
+   - **(b) 迁移**：为已有 schema 单独提供按序编号、经过演练测试的迁移脚本。不得对已有库执行引导脚本或基线 SQL。范例为 `数据库文件/migrations/001-dict-data-deleted-tag.sql`，其要求如下：
+     - 先执行只读预检。发现冲突时报告并中止，不得自动修改或删除业务行。
+     - 每一步须可重复执行，并显式保留 `update_time`。
+     - 在全新基线上运行时须通过且不改变任何内容。
+     - 须配套一个在隔离 Compose MySQL 临时 schema 中对精确旧版基线进行演练的脚本，参照 `scripts/runtime/verify-dict-data-migration.sh`，并在 CI smoke 的 `dictionary_migration` 阶段运行。
+     - 运维步骤（维护窗口、备份与还原、权限、部分完成后重跑）见 [部署与运维说明](部署与运维说明.md#dict-migration-001)。
 2. **后端代码（位于 `basic-framework-system`）**：
    - `dal/dataobject/`：继承 `BaseDO`（含业务唯一键时继承 `UniqueBaseDO`）。
    - `dal/mysql/`：继承 `BaseMapperX<T>`，查询条件封装在 `LambdaQueryWrapperX`。

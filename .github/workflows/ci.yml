@@ -165,6 +165,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         id: checkout
         with:
+          fetch-depth: 0
           ref: ${{ env.EXPECTED_SHA }}
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -226,6 +227,7 @@ jobs:
               backend_build) msg="build backend package" ;;
               environment) msg="prepare isolated environment" ;;
               middleware) msg="start MySQL and Redis" ;;
+              dictionary_migration) msg="verify legacy dictionary migration" ;;
               seed) msg="import synthetic fixture" ;;
               backend_start) msg="start backend" ;;
               backend_readiness) msg="wait for backend readiness" ;;
@@ -308,6 +310,8 @@ jobs:
             mark db_unknown_database "$1" 'Unknown database'
             mark db_table_missing "$1" "Table '[^']+' doesn't exist"
             mark db_unknown_column "$1" 'Unknown column'
+            mark db_collation_mix "$1" 'Illegal mix of collations'
+            mark spring_dependency_cycle "$1" 'dependencies of some of the beans in the application context form a cycle'
             mark redis_auth "$1" 'NOAUTH|WRONGPASS'
             mark redis_connect "$1" 'Unable to connect to Redis'
             mark connection_refused "$1" 'Connection refused'
@@ -449,6 +453,8 @@ jobs:
           python3 -B scripts/runtime/init_local_dev.py --apply
           enter_stage middleware
           sh scripts/runtime/start_dev_stack.sh
+          enter_stage dictionary_migration
+          bash scripts/runtime/verify-dict-data-migration.sh
           enter_stage seed
           set +e
           "$py" scripts/runtime/smoke-seed.py | "${compose[@]}" exec -T mysql sh -c \
@@ -520,7 +526,7 @@ jobs:
                 failure|cancelled)
                   recorded=$(head -n 1 "$RUNNER_TEMP/smoke-stage" 2>/dev/null || true)
                   case "$recorded" in
-                    prepare|backend_build|environment|middleware|seed|backend_start|backend_readiness|frontend_start|frontend_readiness|browser|cleanup)
+                    prepare|backend_build|environment|middleware|dictionary_migration|seed|backend_start|backend_readiness|frontend_start|frontend_readiness|browser|cleanup)
                       failed_stage=$recorded ;;
                     *) failed_stage=smoke_unknown ;;
                   esac
