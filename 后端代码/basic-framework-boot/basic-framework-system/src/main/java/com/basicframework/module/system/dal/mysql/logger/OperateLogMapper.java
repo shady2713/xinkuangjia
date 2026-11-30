@@ -77,22 +77,26 @@ public interface OperateLogMapper extends BaseMapperX<OperateLogDO> {
                 .orderByDesc(OperateLogDO::getId);
     }
 
+    /**
+     * 历史审计归属过滤：按保留的 system_users 行（含已软删用户）判定平台与部门数据权限，
+     * 不再要求归属用户处于未删除状态；日志自身的逻辑删除仍由 MyBatis-Plus 全局逻辑删除生效。
+     */
     private static void applyPlatformFilter(LambdaQueryWrapperX<OperateLogDO> query,
                                             String operatorPlatformType,
                                             boolean includeUnattributed) {
         String normalizedPlatform = AdminPlatformTypeEnum.defaultType(operatorPlatformType);
         if (AdminPlatformTypeEnum.BUSINESS_ADMIN.getType().equals(normalizedPlatform)) {
             query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
-                            + " AND u.deleted = 0 AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
+                            + " AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
                     normalizedPlatform, "");
         } else if (includeUnattributed) {
             query.apply("(system_operate_log.user_id IS NULL OR system_operate_log.user_id = 0"
                             + " OR EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
-                            + " AND u.deleted = 0 AND u.user_type = {0}))",
+                            + " AND u.user_type = {0}))",
                     normalizedPlatform);
         } else {
             query.apply("EXISTS (SELECT 1 FROM system_users u WHERE u.id = system_operate_log.user_id"
-                            + " AND u.deleted = 0 AND u.user_type = {0})",
+                            + " AND u.user_type = {0})",
                     normalizedPlatform);
         }
     }
@@ -110,7 +114,7 @@ public interface OperateLogMapper extends BaseMapperX<OperateLogDO> {
             SELECT CAST(l.create_time AS DATE) AS stat_date,
                    COUNT(1) AS total_count
             FROM system_operate_log l
-            INNER JOIN system_users u ON u.id = l.user_id AND u.deleted = 0
+            INNER JOIN system_users u ON u.id = l.user_id
             WHERE l.deleted = 0
               AND l.create_time &gt;= #{startTime}
               <choose>
@@ -141,7 +145,7 @@ public interface OperateLogMapper extends BaseMapperX<OperateLogDO> {
             <script>
             SELECT l.id, l.type, l.sub_type, l.action, l.create_time
             FROM system_operate_log l
-            INNER JOIN system_users u ON u.id = l.user_id AND u.deleted = 0
+            INNER JOIN system_users u ON u.id = l.user_id
             WHERE l.deleted = 0
               AND l.create_time &gt;= #{startTime}
               <choose>
