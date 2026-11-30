@@ -180,6 +180,9 @@ public class RoleServiceImpl implements RoleService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     @CacheEvict(value = RedisKeyConstants.ROLE, allEntries = true)
+    @OperateLog(type = SYSTEM_ROLE_TYPE, subType = SYSTEM_ROLE_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_ROLE_DELETE_LIST_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_ROLE_DELETE_LIST_FAIL, batchIds = "#ids")
     public void deleteRoleList(List<Long> ids) {
         // 1. 校验全部角色可删除且均未被用户引用
         List<RoleDO> roles = ids.stream()

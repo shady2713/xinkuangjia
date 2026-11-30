@@ -8,6 +8,7 @@ import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.util.collection.CollectionUtils;
 import com.basicframework.framework.datapermission.core.annotation.DataPermission;
 import com.basicframework.framework.datapermission.core.util.DataPermissionUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.dal.dataobject.permission.MenuDO;
@@ -41,6 +42,7 @@ import com.basicframework.module.system.enums.ErrorCodeConstants;
 
 import static com.basicframework.framework.common.util.collection.CollectionUtils.convertSet;
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * 权限 Service 实现类
@@ -527,6 +529,9 @@ public class PermissionServiceImpl implements PermissionService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_ROLE_TYPE, subType = SYSTEM_ROLE_DATA_SCOPE_SUB_TYPE, bizId = "#roleId",
+            action = SYSTEM_ROLE_DATA_SCOPE_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_ROLE_DATA_SCOPE_FAIL)
     public void assignRoleDataScope(Long roleId, Integer dataScope, Set<Long> dataScopeDeptIds) {
         RoleDO role = validateRolePlatform(roleId);
         Set<Long> holderUserIds = convertSet(

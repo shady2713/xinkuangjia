@@ -358,6 +358,9 @@ public class AdminUserServiceImpl implements AdminUserService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_USER_TYPE, subType = SYSTEM_USER_UPDATE_STATUS_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_USER_UPDATE_STATUS_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_USER_UPDATE_STATUS_FAIL)
     public void updateUserStatus(Long id, Integer status, String userType) {
         if (Objects.equals(SecurityFrameworkUtils.getLoginUserId(), id)
                 && CommonStatusEnum.isDisable(status)) {
@@ -415,6 +418,9 @@ public class AdminUserServiceImpl implements AdminUserService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_USER_TYPE, subType = SYSTEM_USER_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_USER_DELETE_LIST_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_USER_DELETE_LIST_FAIL, batchIds = "#ids")
     public void deleteUserList(List<Long> ids, String userType) {
         // 先一次性查询并校验全部用户，任一用户不存在或跨平台时整体拒绝删除。
         List<Long> validatedIds = validateUserListForPlatform(ids, userType);
