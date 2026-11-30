@@ -4,6 +4,13 @@
 import { computed, shallowRef } from 'vue';
 
 const SESSION_KEY = 'bf_session';
+/**
+ * Screen-lock markers are scoped per login: `bf_lock:<sessionId>` holds only that same opaque ID
+ * (never a credential); any other value is ignored. Each login only ever writes or removes its own
+ * key, so an old tab dropping its marker cannot race a new login's marker on a shared key.
+ */
+const LOCK_KEY_PREFIX = 'bf_lock:';
+const LOGOUT_KEY_PREFIX = 'bf_logout:';
 const LEGACY_ACCESS_KEY = 'bf_access_token';
 const LEGACY_REFRESH_KEY = 'bf_refresh_token';
 const LEGACY_PASSWORD_CHANGE_KEY = 'bf_password_change_required';
@@ -120,7 +127,10 @@ function applySession(next: SessionSnapshot, fromStorage = false): void {
     current.loginPlatform !== next.loginPlatform
   ) {
     sessionFromStorage = fromStorage;
+    const idChanged = current.sessionId !== next.sessionId;
     session.value = next;
+    // The lock state is per login: re-read the marker of whichever login is now current.
+    if (idChanged) syncLockMarker();
   }
 }
 
@@ -141,15 +151,53 @@ function persistSession(next: SessionSnapshot): void {
   applySession(next);
 }
 
-/** Read-only sync from other tabs; never writes storage. key=null means storage was cleared. */
+function lockKeyFor(id: string): string {
+  return LOCK_KEY_PREFIX + id;
+}
+
+/** Returns `id` only while that login's own marker is present and well-formed. */
+function readLockMarker(id: string | null): string | null {
+  if (!id) return null;
+  try {
+    return localStorage.getItem(lockKeyFor(id)) === id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Login ID whose own marker was last read as present; null when the current login is unlocked. */
+const lockMarker = shallowRef<string | null>(readLockMarker(session.value.sessionId));
+
+function syncLockMarker(): void {
+  const next = readLockMarker(session.value.sessionId);
+  if (lockMarker.value !== next) {
+    lockMarker.value = next;
+  }
+}
+
+/** Drops only the given login's own key; no read-then-delete on a key shared with other logins. */
+function removeLockMarkerFor(id: string | null): void {
+  if (id) {
+    localStorage.removeItem(lockKeyFor(id));
+  }
+  syncLockMarker();
+}
+
+/**
+ * Read-only sync from other tabs; never writes storage. key=null means storage was cleared.
+ * Session and lock marker are re-read independently, so event ordering does not matter:
+ * the lock state is always derived from the current login's own marker.
+ */
 window.addEventListener('storage', (event: StorageEvent) => {
   if (event.storageArea !== null && event.storageArea !== localStorage) {
     return;
   }
-  if (event.key !== null && event.key !== SESSION_KEY && !LEGACY_KEYS.includes(event.key)) {
-    return;
+  if (event.key === null || event.key.startsWith(LOCK_KEY_PREFIX)) {
+    syncLockMarker();
   }
-  syncSession();
+  if (event.key === null || event.key === SESSION_KEY || LEGACY_KEYS.includes(event.key)) {
+    syncSession();
+  }
 });
 
 /** Single in-memory source of the flag, exposed read-only. */
@@ -166,6 +214,67 @@ export const sessionId = computed(() => loginSession.value.id);
 /** 仅业务登录需要在地址中明确标识平台。 */
 export function loginPlatformQuery(platform: LoginPlatform | undefined): { platform?: 'business' } {
   return platform === 'business' ? { platform } : {};
+}
+
+/** Legacy records lack loginPlatform; map the account's userType like the backend (blank = business). */
+export function platformFromUserType(userType: string | null | undefined): LoginPlatform | undefined {
+  if (userType === 'super_admin') return 'super';
+  if (!userType || userType === 'business_admin') return 'business';
+  return undefined;
+}
+
+/** True only while the stored lock marker names the current login; stale markers are ignored. */
+export const sessionLocked = computed(() => {
+  const id = session.value.sessionId;
+  return id !== null && lockMarker.value === id;
+});
+
+/** Lock state re-read from storage first, so a queued StorageEvent cannot race. */
+export function isSessionLocked(): boolean {
+  syncSession();
+  syncLockMarker();
+  return sessionLocked.value;
+}
+
+/** Visible synchronously to unlocks in every tab while the logout request is pending. */
+export function setLogoutPending(owner: string, pending: boolean): void {
+  const key = LOGOUT_KEY_PREFIX + owner;
+  if (pending) localStorage.setItem(key, owner);
+  else localStorage.removeItem(key);
+}
+
+export function canUnlockSession(owner: string): boolean {
+  return isSessionLocked() && session.value.sessionId === owner
+    && localStorage.getItem(LOGOUT_KEY_PREFIX + owner) === null;
+}
+
+/**
+ * Locks the given login in every tab sharing it. A legacy record whose ID is tab-local is first
+ * persisted with that ID, so the marker survives reload and binds same-session tabs.
+ */
+export function lockSession(expectedSessionId: string): boolean {
+  const currentId = getSessionId();
+  if (!currentId || currentId !== expectedSessionId) return false;
+  let persistedId: unknown;
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    persistedId = raw === null ? undefined : (JSON.parse(raw) as Record<string, unknown> | null)?.sessionId;
+  } catch {
+    persistedId = undefined;
+  }
+  if (persistedId !== currentId) {
+    persistSession({ ...session.value });
+  }
+  localStorage.setItem(lockKeyFor(currentId), currentId);
+  syncLockMarker();
+  return true;
+}
+
+/** Clears the lock only for the given login; never removes a marker naming another login. */
+export function unlockSession(expectedSessionId: string): boolean {
+  if (getSessionId() !== expectedSessionId) return false;
+  removeLockMarkerFor(expectedSessionId);
+  return true;
 }
 
 /** Current login ID, synchronized with storage first so a queued StorageEvent cannot race. */
@@ -218,7 +327,8 @@ export function setLoginTokens(
   expectedSessionId?: string | null,
   platform?: LoginPlatform,
 ): boolean {
-  if (expectedSessionId !== undefined && getSessionId() !== expectedSessionId) return false;
+  const previousId = getSessionId();
+  if (expectedSessionId !== undefined && previousId !== expectedSessionId) return false;
   persistSession({
     accessToken,
     refreshToken,
@@ -226,6 +336,9 @@ export function setLoginTokens(
     sessionId: newSessionId(),
     loginPlatform: platform,
   });
+  // The replaced login's lock is meaningless now; a marker naming any other login is kept.
+  removeLockMarkerFor(previousId);
+  if (previousId) setLogoutPending(previousId, false);
   return true;
 }
 
@@ -252,10 +365,14 @@ export function setPasswordChangeRequired(
 
 /** Logout: legacy keys go first so other tabs never re-read stale values. */
 export function clearTokens(expectedSessionId?: string | null): boolean {
-  if (expectedSessionId !== undefined && getSessionId() !== expectedSessionId) return false;
+  const clearedId = getSessionId();
+  if (expectedSessionId !== undefined && clearedId !== expectedSessionId) return false;
   removeLegacyKeys();
   localStorage.removeItem(SESSION_KEY);
   legacyId = null;
   applySession(EMPTY_SESSION);
+  // Only the signed-out login's own marker is dropped, after the session itself is gone.
+  removeLockMarkerFor(clearedId);
+  if (clearedId) setLogoutPending(clearedId, false);
   return true;
 }

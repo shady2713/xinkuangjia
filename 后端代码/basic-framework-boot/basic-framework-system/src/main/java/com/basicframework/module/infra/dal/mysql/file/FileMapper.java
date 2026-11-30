@@ -37,20 +37,24 @@ public interface FileMapper extends BaseMapperX<FileDO> {
                                                     String operatorPlatformType,
                                                     boolean includeUnattributed) {
         LambdaQueryWrapperX<FileDO> query = buildBasePageQuery(reqVO);
+        // 上传人 ID 与 creator 精确十进制文本匹配：两侧均 CAST 为 CHAR(64)，MySQL 中结果统一采用连接字符集/排序规则，
+        // 避免 Illegal mix of collations；显式长度避免 H2 中裸 AS CHAR 截断为单字符
+        String ownerMatch = "CAST(u.id AS CHAR(64)) = CAST(infra_file.creator AS CHAR(64))";
+        // 历史文件元数据按保留的 system_users 行（含已软删上传人）判定归属；文件自身逻辑删除仍由全局逻辑删除生效
         if ("super_admin".equals(operatorPlatformType)) {
             if (includeUnattributed) {
                 query.apply("(infra_file.creator IS NULL OR infra_file.creator = {0}"
-                                + " OR EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
-                                + " AND u.deleted = 0 AND u.user_type = {1}))",
+                                + " OR EXISTS (SELECT 1 FROM system_users u WHERE " + ownerMatch
+                                + " AND u.user_type = {1}))",
                         "", "super_admin");
             } else {
-                query.apply("EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
-                                + " AND u.deleted = 0 AND u.user_type = {0})",
+                query.apply("EXISTS (SELECT 1 FROM system_users u WHERE " + ownerMatch
+                                + " AND u.user_type = {0})",
                         "super_admin");
             }
         } else {
-            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE CAST(u.id AS CHAR) = infra_file.creator"
-                            + " AND u.deleted = 0 AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
+            query.apply("EXISTS (SELECT 1 FROM system_users u WHERE " + ownerMatch
+                            + " AND (u.user_type = {0} OR u.user_type IS NULL OR u.user_type = {1}))",
                     "business_admin", "");
         }
         return selectPage(reqVO, query);

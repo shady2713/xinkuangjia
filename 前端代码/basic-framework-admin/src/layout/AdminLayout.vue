@@ -22,11 +22,13 @@ import {
   RotateCw,
   UserRound,
 } from '@lucide/vue';
-import { ElMessage, type MenuInstance } from 'element-plus';
+import axios from 'axios';
+import { ElMessage, ElMessageBox, type MenuInstance } from 'element-plus';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import type { MenuRouteItem } from '@/api/auth';
+import { resolveErrorMessage } from '@/api/request';
 import FormDialog from '@/components/FormDialog.vue';
 import MenuIcon from '@/components/MenuIcon.vue';
 import { getAppConfig } from '@/config/app';
@@ -38,7 +40,7 @@ import { useAppStore } from '@/stores/app';
 import { useTabsStore } from '@/stores/tabs';
 import { useUserStore } from '@/stores/user';
 import { confirmCurrentSession } from '@/utils/confirm';
-import { sessionId } from '@/utils/token';
+import { platformFromUserType, sessionId } from '@/utils/token';
 
 const route = useRoute();
 const router = useRouter();
@@ -54,9 +56,8 @@ const sidebarHovering = ref(false);
 const menuRef = ref<MenuInstance | null>(null);
 let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 
-// 锁屏设置弹窗
+// 锁屏确认弹窗（解锁时校验当前账号登录密码，不再设置单独的锁屏密码）
 const lockModalVisible = ref(false);
-const lockPasswordInput = ref('');
 
 /** 折叠态下且开启 expandOnHover 时，鼠标悬停自动浮层展开 */
 const effectiveCollapsed = computed(
@@ -209,9 +210,23 @@ watch(
 
 watch(sessionId, () => {
   lockModalVisible.value = false;
-  lockPasswordInput.value = '';
-  appStore.resetLockScreen();
 });
+
+/**
+ * While locked every protected part of the layout is unmounted (see template), which also
+ * tears down its teleported dialogs, poppers and page shortcuts. Global message boxes are
+ * not owned by any component, so they are closed here; their pending actions never run.
+ */
+watch(
+  () => appStore.isLockScreen,
+  (locked) => {
+    if (!locked) return;
+    lockModalVisible.value = false;
+    sidebarHovering.value = false;
+    ElMessageBox.close();
+  },
+  { immediate: true, flush: 'sync' },
+);
 
 function handleCloseTab(path: string) {
   const nextPath = tabsStore.removeTab(path);
@@ -261,28 +276,55 @@ function toggleFullscreen() {
 }
 
 function openLockModal() {
-  lockPasswordInput.value = '';
   lockModalVisible.value = true;
 }
 
 function submitLockScreen() {
-  const pwd = lockPasswordInput.value.trim();
-  if (!pwd) {
-    ElMessage.warning('请设置锁屏密码');
-    return;
-  }
   lockModalVisible.value = false;
-  lockPasswordInput.value = '';
-  appStore.lockScreen(pwd);
+  if (!appStore.lockScreen()) {
+    ElMessage.warning('当前登录状态已变化，无法锁定屏幕');
+  }
 }
 
-function handleUnlock(password: string, done: (ok: boolean) => void) {
-  done(appStore.unlockScreen(password));
+/** Verifies the plaintext through a regular login of the current account; never stores it. */
+async function handleUnlock(
+  password: string,
+  captchaVerification: string | undefined,
+  done: (error?: string) => void,
+) {
+  const owner = sessionId.value;
+  if (!userStore.userInfo) {
+    // Identity may be missing after a transient bootstrap failure; reload it with the current session.
+    await userStore.refreshUserInfo().catch(() => undefined);
+  }
+  const identity = userStore.lockIdentity();
+  if (!identity || identity.owner !== owner) {
+    done('无法确认当前登录账号，请返回登录后重新进入');
+    return;
+  }
+  try {
+    await userStore.unlockByPassword(identity, password, captchaVerification);
+  } catch (error) {
+    done(
+      axios.isCancel(error)
+        ? '登录状态已变化，请重新操作'
+        : resolveErrorMessage(error, '密码校验失败，请重试'),
+    );
+    return;
+  }
+  done();
+  if (userStore.passwordChangeRequired && route.path !== '/profile/change-password') {
+    await router.replace('/profile/change-password');
+  }
+}
+
+async function logoutToPlatformLogin() {
+  const fallbackPlatform = platformFromUserType(userStore.userInfo?.userType);
+  await returnToLoginAfter(userStore.logout, fallbackPlatform);
 }
 
 async function handleLockLogout() {
-  appStore.resetLockScreen();
-  await returnToLoginAfter(userStore.logout);
+  await logoutToPlatformLogin();
 }
 
 async function promptLogout() {
@@ -291,13 +333,13 @@ async function promptLogout() {
     confirmText: '确定',
     cancelText: '取消',
   });
-  if (confirmed) {
-    appStore.resetLockScreen();
-    await returnToLoginAfter(userStore.logout);
+  if (confirmed && !appStore.isLockScreen) {
+    await logoutToPlatformLogin();
   }
 }
 
 async function handleUserCommand(cmd: string) {
+  if (appStore.isLockScreen) return;
   if (cmd === 'profile') {
     await router.push('/profile');
     return;
@@ -312,6 +354,7 @@ async function handleUserCommand(cmd: string) {
 }
 
 function handleGlobalShortcut(event: KeyboardEvent) {
+  if (appStore.isLockScreen) return;
   if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const target = event.target as HTMLElement | null;
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -343,8 +386,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="relative flex h-full w-full overflow-hidden">
+    <!-- 锁屏期间卸载全部受保护内容（菜单、页面、弹层、快捷入口），仅保留锁屏与其验证码。 -->
     <!-- 侧边栏占位容器：折叠悬停临时展开时不挤压右侧表格与图表 -->
     <div
+      v-if="!appStore.isLockScreen"
       v-show="!contentMaximized"
       class="relative h-full shrink-0 transition-[width] duration-200 ease-in-out"
       :style="{
@@ -437,7 +482,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧主区 -->
-    <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <div v-if="!appStore.isLockScreen" class="flex min-w-0 flex-1 flex-col overflow-hidden">
       <!-- 顶部导航栏 (50px) -->
       <header
         v-show="!contentMaximized"
@@ -521,6 +566,7 @@ onBeforeUnmount(() => {
             <div
               class="ml-1 mr-1.5 flex cursor-pointer items-center justify-center rounded-full p-1 transition hover:bg-[#f4f4f5]"
               :title="displayName"
+              aria-label="用户菜单"
             >
               <div class="relative inline-flex">
                 <el-avatar
@@ -653,8 +699,9 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
-    <!-- 锁屏密码设置弹窗 -->
+    <!-- 锁屏确认弹窗 -->
     <FormDialog
+      v-if="!appStore.isLockScreen"
       v-model="lockModalVisible"
       title="锁定屏幕"
       width="420px"
@@ -671,15 +718,9 @@ onBeforeUnmount(() => {
           {{ displayName.slice(0, 1).toUpperCase() }}
         </el-avatar>
         <div class="mb-4 text-sm font-medium text-[#18181b]">{{ displayName }}</div>
-        <el-input
-          v-model="lockPasswordInput"
-          type="password"
-          show-password
-          size="large"
-          :maxlength="32"
-          placeholder="请输入本次锁屏密码"
-          @keyup.enter="submitLockScreen"
-        />
+        <p class="text-center text-xs text-[#71717a]">
+          锁定后需输入当前账号的登录密码解锁，同一登录会话的其他标签页将同步锁定。
+        </p>
       </div>
     </FormDialog>
 

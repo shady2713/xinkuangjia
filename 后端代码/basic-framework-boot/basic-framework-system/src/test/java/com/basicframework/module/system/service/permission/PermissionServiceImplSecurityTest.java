@@ -459,6 +459,138 @@ class PermissionServiceImplSecurityTest {
                         ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
     }
 
+    // ========== canManageCreatorResource：已删除墓碑与真实缺失创建者 ==========
+
+    /** 验证同平台（新管理平台）软删除墓碑的资源仍可由同平台全部数据范围操作者管理。 */
+    @Test
+    void canManageCreatorResourceAllowsSamePlatformTombstoneForSuperAll() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenInactiveCreator(50L, ownerProjection(50L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), 300L, true));
+
+        assertThat(permissionService.canManageCreatorResource(1L, "50")).isTrue();
+        // 墓碑的角色授权已在删除时移除，不能再走活跃创建者的角色/部门比对。
+        verify(roleService, never()).hasAnySuperAdmin(org.mockito.ArgumentMatchers.any());
+    }
+
+    /** 验证跨平台软删除墓碑的资源即使是新管理平台全部数据范围操作者也不可管理。 */
+    @Test
+    void canManageCreatorResourceRejectsCrossPlatformTombstone() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenInactiveCreator(51L, ownerProjection(51L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), 300L, true));
+
+        assertThat(permissionService.canManageCreatorResource(1L, "51")).isFalse();
+    }
+
+    /** 验证历史空平台墓碑按业务平台兜底，同样不得被新管理平台跨平台管理。 */
+    @Test
+    void canManageCreatorResourceRejectsLegacyBlankPlatformTombstoneForSuperPlatform() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenInactiveCreator(52L, ownerProjection(52L, null, null, true));
+
+        assertThat(permissionService.canManageCreatorResource(1L, "52")).isFalse();
+    }
+
+    /** 验证同平台墓碑仍保持原受限授权：非全部数据范围（即使部门覆盖墓碑所在部门）不可管理。 */
+    @Test
+    void canManageCreatorResourceRejectsSamePlatformTombstoneWithoutAllScope() {
+        givenOperator(2L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), false);
+        givenInactiveCreator(53L, ownerProjection(53L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), 100L, true));
+
+        assertThat(permissionService.canManageCreatorResource(2L, "53")).isFalse();
+    }
+
+    /** 验证同平台墓碑仍保持原受限授权：业务平台全部数据范围操作者不属于新管理平台，不可管理。 */
+    @Test
+    void canManageCreatorResourceRejectsBusinessPlatformTombstoneForBusinessAllScope() {
+        givenOperator(3L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), true);
+        givenInactiveCreator(54L, ownerProjection(54L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), 100L, true));
+
+        assertThat(permissionService.canManageCreatorResource(3L, "54")).isFalse();
+    }
+
+    /** 验证真实缺失的创建者沿用原无归属兜底：仅新管理平台全部数据范围操作者可管理。 */
+    @Test
+    void canManageCreatorResourceKeepsMissingCreatorFallback() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenOperator(2L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), false);
+        givenOperator(3L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), true);
+        givenInactiveCreator(60L, null);
+
+        assertThat(permissionService.canManageCreatorResource(1L, "60")).isTrue();
+        assertThat(permissionService.canManageCreatorResource(2L, "60")).isFalse();
+        assertThat(permissionService.canManageCreatorResource(3L, "60")).isFalse();
+    }
+
+    /** 验证空白、非数字和非正数创建者仍按无归属兜底处理，且不触发墓碑投影查询。 */
+    @Test
+    void canManageCreatorResourceKeepsUnownedFallbackWithoutProjectionLookup() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenOperator(3L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), true);
+
+        for (String creator : new String[]{null, " ", "system", "0", "-5"}) {
+            assertThat(permissionService.canManageCreatorResource(1L, creator)).isTrue();
+            assertThat(permissionService.canManageCreatorResource(3L, creator)).isFalse();
+        }
+        verify(userService, never()).getOwnerProjectionIncludingDeleted(org.mockito.ArgumentMatchers.any());
+    }
+
+    /** 验证行存在且未删除却无法按活跃用户读取的异常状态 fail-closed 拒绝。 */
+    @Test
+    void canManageCreatorResourceRejectsInconsistentNonDeletedProjection() {
+        givenOperator(1L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), true);
+        givenInactiveCreator(70L, ownerProjection(70L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), 100L, false));
+
+        assertThat(permissionService.canManageCreatorResource(1L, "70")).isFalse();
+    }
+
+    /** 验证活跃创建者仍走原有同平台与部门检查，不查询墓碑投影。 */
+    @Test
+    void canManageCreatorResourceKeepsActiveOwnerChecks() {
+        givenOperator(2L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), false);
+        RoleDO operatorRole = buildOperatorRole(DataScopeEnum.DEPT_CUSTOM.getScope());
+        operatorRole.setRoleType(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+        doReturn(List.of(operatorRole)).when(permissionService).getEnableUserRoleListByUserIdFromCache(2L);
+        when(roleService.hasAnySuperAdmin(Set.of(2L))).thenReturn(false);
+        doReturn(Collections.emptyList()).when(permissionService).getEnableUserRoleListByUserIdFromCache(80L);
+        when(roleService.hasAnySuperAdmin(Collections.emptySet())).thenReturn(false);
+        when(userService.getUser(80L))
+                .thenReturn(ownerProjection(80L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), 100L, false));
+        when(userService.getUser(81L))
+                .thenReturn(ownerProjection(81L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), 100L, false));
+
+        assertThat(permissionService.canManageCreatorResource(2L, "80")).isTrue();
+        assertThat(permissionService.canManageCreatorResource(2L, "81")).isFalse();
+        verify(userService, never()).getOwnerProjectionIncludingDeleted(org.mockito.ArgumentMatchers.any());
+    }
+
+    /** 准备操作者用户及其部门数据权限；非全部范围时仅覆盖部门 100。 */
+    private void givenOperator(Long id, String platform, boolean all) {
+        AdminUserDO operator = new AdminUserDO();
+        operator.setId(id);
+        operator.setUserType(platform);
+        when(userService.getUser(id)).thenReturn(operator);
+        DeptDataPermissionRespDTO perm = new DeptDataPermissionRespDTO();
+        perm.setAll(all);
+        perm.setDeptIds(all ? Set.of() : Set.of(100L));
+        doReturn(perm).when(permissionService).getDeptDataPermission(id);
+    }
+
+    /** 准备活跃用户查询不到的创建者，并给出其含软删除行的最小投影（null 表示物理缺失）。 */
+    private void givenInactiveCreator(Long creatorId, AdminUserDO projection) {
+        when(userService.getUser(creatorId)).thenReturn(null);
+        when(userService.getOwnerProjectionIncludingDeleted(creatorId)).thenReturn(projection);
+    }
+
+    /** 构造仅含 id/平台/部门/删除标记的最小用户投影。 */
+    private static AdminUserDO ownerProjection(Long id, String platform, Long deptId, boolean deleted) {
+        AdminUserDO user = new AdminUserDO();
+        user.setId(id);
+        user.setUserType(platform);
+        user.setDeptId(deptId);
+        user.setDeleted(deleted);
+        return user;
+    }
+
     /** 构造业务管理平台菜单节点。 */
     private static MenuDO buildMenu(Long id, Long parentId, Integer status) {
         MenuDO menu = new MenuDO();

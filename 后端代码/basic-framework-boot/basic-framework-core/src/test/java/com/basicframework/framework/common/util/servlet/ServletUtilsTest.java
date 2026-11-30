@@ -1,7 +1,15 @@
 package com.basicframework.framework.common.util.servlet;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockHttpServletRequest;
+
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -11,6 +19,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author shady
  */
 class ServletUtilsTest {
+
+    /** 恢复静态可信代理配置为默认兼容策略，避免影响其他用例。 */
+    @AfterEach
+    void resetTrustedProxies() {
+        ServletUtils.setTrustedProxies(null);
+    }
 
     /**
      * 验证公网直连请求携带伪造 {@code X-Forwarded-For} 时被忽略，返回真实直连地址。
@@ -74,6 +88,90 @@ class ServletUtilsTest {
         ipv6Client.setRemoteAddr("fd00:10::5");
         ipv6Client.addHeader("X-Forwarded-For", "2001:db8::1, 172.18.0.5");
         assertThat(ServletUtils.getClientIP(ipv6Client)).isEqualTo("2001:db8::1");
+    }
+
+    /** 验证显式 CIDR 配置下公网直连请求忽略伪造转发头，返回直连地址。 */
+    @Test
+    void explicitCidrsIgnoreForwardedHeadersOnDirectRequest() {
+        ServletUtils.setTrustedProxies(List.of("127.0.0.1/32,::1/128,172.16.0.0/12"));
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setRemoteAddr("203.0.113.15");
+        request.addHeader("X-Forwarded-For", "198.51.100.99");
+        request.addHeader("X-Real-IP", "198.51.100.88");
+
+        assertThat(ServletUtils.getClientIP(request)).isEqualTo("203.0.113.15");
+    }
+
+    /** 验证显式 CIDR 入口拓扑：剥离白名单内部跳点取右起首个外部 IP；未列入白名单的内网直连不解析转发头。 */
+    @Test
+    void explicitCidrsResolveClientBehindIngressWithInternalHops() {
+        ServletUtils.setTrustedProxies(List.of("172.16.0.0/12", "10.0.0.0/8"));
+        MockHttpServletRequest ingress = new MockHttpServletRequest();
+        ingress.setRemoteAddr("172.18.0.5");
+        ingress.addHeader("X-Forwarded-For", "1.2.3.4, 198.51.100.7, 10.0.0.2, 172.18.0.9");
+        assertThat(ServletUtils.getClientIP(ingress)).isEqualTo("198.51.100.7");
+
+        MockHttpServletRequest unlistedIntranet = new MockHttpServletRequest();
+        unlistedIntranet.setRemoteAddr("192.168.1.9");
+        unlistedIntranet.addHeader("X-Forwarded-For", "198.51.100.7");
+        assertThat(ServletUtils.getClientIP(unlistedIntranet)).isEqualTo("192.168.1.9");
+    }
+
+    /** 验证混合配置保留合法条目，并输出仅含数量与序号、不含原始值的告警。 */
+    @Test
+    void mixedConfigKeepsValidEntriesAndWarnsWithoutRawValues() {
+        ListAppender<ILoggingEvent> appender = attachAppender();
+        try {
+            ServletUtils.setTrustedProxies(List.of("not-a-cidr,172.16.0.0/12", "10.0.0.0/33"));
+        } finally {
+            detachAppender(appender);
+        }
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setRemoteAddr("172.18.0.5");
+        request.addHeader("X-Forwarded-For", "198.51.100.7");
+        assertThat(ServletUtils.getClientIP(request)).isEqualTo("198.51.100.7");
+
+        assertThat(appender.list).hasSize(1);
+        ILoggingEvent event = appender.list.get(0);
+        assertThat(event.getLevel()).isEqualTo(Level.WARN);
+        assertThat(event.getFormattedMessage())
+                .contains("TRUSTED_PROXIES", "ignored 2 of 3", "[1, 3]")
+                .doesNotContain("not-a-cidr", "10.0.0.0/33", "172.16.0.0/12");
+    }
+
+    /** 验证显式提供但全部非法的配置不信任任何转发来源，而空白配置仍回退默认兼容策略。 */
+    @Test
+    void entirelyMalformedConfigTrustsNoForwardedSourcesButBlankKeepsDefault() {
+        ListAppender<ILoggingEvent> appender = attachAppender();
+        try {
+            ServletUtils.setTrustedProxies(List.of("bogus, 300.1.1.1/8", "172.16.0.0/abc"));
+        } finally {
+            detachAppender(appender);
+        }
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setRemoteAddr("172.18.0.5");
+        request.addHeader("X-Forwarded-For", "198.51.100.7");
+        request.addHeader("X-Real-IP", "198.51.100.8");
+        assertThat(ServletUtils.getClientIP(request)).isEqualTo("172.18.0.5");
+        assertThat(appender.list).hasSize(1);
+        assertThat(appender.list.get(0).getFormattedMessage())
+                .contains("all 3 configured entries are malformed", "[1, 2, 3]")
+                .doesNotContain("bogus", "300.1.1.1", "abc");
+
+        ServletUtils.setTrustedProxies(List.of(" ", " , "));
+        assertThat(ServletUtils.getClientIP(request)).isEqualTo("198.51.100.7");
+    }
+
+    private static ListAppender<ILoggingEvent> attachAppender() {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        ((Logger) LoggerFactory.getLogger(ServletUtils.class)).addAppender(appender);
+        return appender;
+    }
+
+    private static void detachAppender(ListAppender<ILoggingEvent> appender) {
+        ((Logger) LoggerFactory.getLogger(ServletUtils.class)).detachAppender(appender);
+        appender.stop();
     }
 
 }

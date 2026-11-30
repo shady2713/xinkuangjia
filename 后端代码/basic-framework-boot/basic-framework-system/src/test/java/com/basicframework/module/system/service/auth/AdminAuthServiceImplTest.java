@@ -24,14 +24,21 @@ import com.basicframework.module.system.framework.security.login.SmsLoginFailure
 import com.basicframework.module.system.service.logger.LoginLogService;
 import com.basicframework.module.system.service.oauth2.OAuth2TokenService;
 import com.basicframework.module.system.service.user.AdminUserService;
+import com.basicframework.framework.common.util.servlet.ServletUtils;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+
+import java.util.List;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.AUTH_LOGIN_ACCOUNT_LOCKED;
@@ -375,6 +382,37 @@ class AdminAuthServiceImplTest {
         authService.recordSmsAttemptFailure(MOBILE);
 
         verify(smsLoginFailureLockService).recordFailure(eq(MOBILE), isNull());
+    }
+
+    /** 验证短信登录 IP 限流按可信入口代理解析出的真实客户端 IP 归属，公网直连伪造的转发头不影响归属。 */
+    @Test
+    void smsRateLimitAttributesResolvedClientIpBehindTrustedIngress() {
+        ServletUtils.setTrustedProxies(List.of("172.16.0.0/12", "10.0.0.0/8"));
+        MockHttpServletRequest ingress = new MockHttpServletRequest();
+        ingress.setRemoteAddr("172.18.0.5");
+        ingress.addHeader("X-Forwarded-For", "1.2.3.4, 198.51.100.7, 10.0.0.2");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(ingress));
+        doThrow(exception(SMS_CODE_NOT_FOUND)).when(smsCodeService).useSmsCode(any());
+
+        assertThatThrownBy(() -> authService.smsLogin(buildRequest()))
+                .isInstanceOf(ServiceException.class);
+        verify(smsLoginFailureLockService).assertNotLocked(MOBILE, "198.51.100.7");
+        verify(smsLoginFailureLockService).recordFailure(MOBILE, "198.51.100.7");
+
+        MockHttpServletRequest direct = new MockHttpServletRequest();
+        direct.setRemoteAddr("203.0.113.15");
+        direct.addHeader("X-Forwarded-For", "198.51.100.99");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(direct));
+
+        authService.recordSmsAttemptFailure(MOBILE);
+        verify(smsLoginFailureLockService).recordFailure(MOBILE, "203.0.113.15");
+    }
+
+    /** 恢复请求上下文与静态可信代理配置，避免影响其他用例。 */
+    @AfterEach
+    void resetRequestContext() {
+        RequestContextHolder.resetRequestAttributes();
+        ServletUtils.setTrustedProxies(null);
     }
 
     /**

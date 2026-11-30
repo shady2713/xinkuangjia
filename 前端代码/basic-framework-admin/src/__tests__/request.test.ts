@@ -10,6 +10,8 @@ import {
   getRefreshToken,
   getSessionId,
   isPasswordChangeRequired,
+  isSessionLocked,
+  lockSession,
   loginSession,
   passwordChangeRequiredFlag,
   setLoginTokens,
@@ -313,19 +315,19 @@ describe('bf_session snapshot syncs across tabs', () => {
   });
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function reply(config: InternalAxiosRequestConfig, code: number, data: unknown): AxiosResponse {
+  return { data: { code, data, msg: '' }, status: 200, statusText: 'OK', headers: {}, config };
+}
+
 describe('refreshes stay with the login that started the requests', () => {
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>((done) => {
-      resolve = done;
-    });
-    return { promise, resolve };
-  }
-
-  function reply(config: InternalAxiosRequestConfig, code: number, data: unknown): AxiosResponse {
-    return { data: { code, data, msg: '' }, status: 200, statusText: 'OK', headers: {}, config };
-  }
-
   const originalRawAdapter = rawHttp.defaults.adapter;
 
   beforeEach(() => {
@@ -456,6 +458,161 @@ describe('refreshes stay with the login that started the requests', () => {
     await expect(response).resolves.toBe('same login');
     expect(rotate).not.toHaveBeenCalled();
     expect(credentials).toEqual(['Bearer first-access', 'Bearer rotated-access']);
+  });
+});
+
+describe('password unlock and explicit logout', () => {
+  const originalAdapter = rawHttp.defaults.adapter;
+
+  afterEach(() => {
+    rawHttp.defaults.adapter = originalAdapter;
+    clearTokens();
+  });
+
+  function lockedLogin() {
+    setLoginTokens('old-access', 'old-refresh', false, undefined, 'business');
+    const owner = getSessionId()!;
+    expect(lockSession(owner)).toBe(true);
+    const store = useUserStore(createPinia());
+    const unlock = () => store.unlockByPassword(
+      { owner, userId: '7', username: 'fixture', platform: 'business' }, 'fixture',
+    );
+    return { owner, unlock };
+  }
+
+  it('keeps the same login locked after a rejected password unlock and unlocks it on retry', async () => {
+    const { owner, unlock } = lockedLogin();
+    const logoutRequests: [string | undefined, string][] = [];
+    let attempts = 0;
+    rawHttp.defaults.adapter = async (config) => {
+      if (config.url === '/system/auth/login') {
+        if (++attempts === 1) return reply(config, 400, null);
+        return reply(config, 0, { userId: 7, accessToken: 'new-access', refreshToken: 'new-refresh' });
+      }
+      logoutRequests.push([config.url, String(config.headers.Authorization)]);
+      return reply(config, 0, true);
+    };
+
+    await expect(unlock()).rejects.toThrow();
+    expect(attempts).toBe(1);
+    expect([getSessionId(), getAccessToken(), getRefreshToken(), isSessionLocked()])
+      .toEqual([owner, 'old-access', 'old-refresh', true]);
+    expect(logoutRequests).toEqual([]);
+
+    await unlock();
+    expect(attempts).toBe(2);
+    expect([getSessionId(), getAccessToken(), getRefreshToken(), isSessionLocked()])
+      .toEqual([owner, 'new-access', 'new-refresh', false]);
+    expect(logoutRequests).toEqual([['/system/auth/logout', 'Bearer old-access']]);
+  });
+
+  it.each(['unlock first', 'logout first', 'replacement'] as const)(
+    'revokes each issued family when logout overlaps an unlock (%s)', async (order) => {
+      const { owner, unlock } = lockedLogin();
+      const bothSent = deferred<void>();
+      const finishLogin = deferred<void>();
+      const finishLogout = deferred<void>();
+      const revoked: string[] = [];
+      let attempts = 0;
+      rawHttp.defaults.adapter = async (config) => {
+        if (config.url === '/system/auth/login') {
+          const n = ++attempts;
+          if (n === 2) bothSent.resolve();
+          await finishLogin.promise;
+          return reply(config, 0, { userId: 7, accessToken: `issued-${n}`, refreshToken: `refresh-${n}` });
+        }
+        expect(config.url).toBe('/system/auth/logout');
+        revoked.push(String(config.headers.Authorization));
+        if (config.headers.Authorization === 'Bearer old-access') await finishLogout.promise;
+        return reply(config, 0, true);
+      };
+      const canceled = Promise.all([unlock(), unlock()].map(
+        attempt => expect(attempt).rejects.toMatchObject({ code: 'ERR_CANCELED' }),
+      ));
+      await bothSent.promise;
+      // A second store shares storage as a peer tab would.
+      const logout = useUserStore(createPinia()).logout();
+      if (order === 'logout first') {
+        finishLogout.resolve();
+        expect(await logout).toBe(true);
+      } else if (order === 'replacement') {
+        setLoginTokens('peer-access', 'peer-refresh', false, owner, 'super');
+        lockSession(getSessionId()!);
+      }
+      finishLogin.resolve();
+      await canceled;
+      if (order === 'unlock first') {
+        expect(isSessionLocked()).toBe(true);
+        expect(getAccessToken()).toBe('old-access');
+      }
+      finishLogout.resolve();
+      expect(await logout).toBe(order !== 'replacement');
+      expect(revoked.sort()).toEqual(['Bearer issued-1', 'Bearer issued-2', 'Bearer old-access']);
+      expect([getAccessToken(), getRefreshToken(), isSessionLocked()]).toEqual(
+        order === 'replacement' ? ['peer-access', 'peer-refresh', true] : ['', '', false],
+      );
+    },
+  );
+
+  it('keeps the successful unlock and discards an older response even after locking again', async () => {
+    const { owner, unlock } = lockedLogin();
+    const firstSent = deferred<void>();
+    const finishFirst = deferred<void>();
+    const revoked: string[] = [];
+    let attempts = 0;
+    rawHttp.defaults.adapter = async (config) => {
+      if (config.url === '/system/auth/login') {
+        const n = ++attempts;
+        if (n === 1) {
+          firstSent.resolve();
+          await finishFirst.promise;
+        }
+        return reply(config, 0, { userId: 7, accessToken: `issued-${n}`, refreshToken: `refresh-${n}` });
+      }
+      expect(config.url).toBe('/system/auth/logout');
+      revoked.push(String(config.headers.Authorization));
+      return reply(config, 0, true);
+    };
+    const canceled = expect(unlock()).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    await firstSent.promise;
+    setTokens('rotated-access', 'old-refresh', false, owner);
+    await unlock();
+    expect(isSessionLocked()).toBe(false);
+    expect(lockSession(owner)).toBe(true);
+    finishFirst.resolve();
+    await canceled;
+    expect([getSessionId(), getAccessToken(), getRefreshToken(), isSessionLocked()])
+      .toEqual([owner, 'issued-2', 'refresh-2', true]);
+    expect(revoked).toEqual(['Bearer rotated-access', 'Bearer issued-1']);
+  });
+
+  it('clears locally on logout transport failure and revokes a concurrent refresh', async () => {
+    const { owner } = lockedLogin();
+    const refreshSent = deferred<void>();
+    const finishRefresh = deferred<void>();
+    const revoked: string[] = [];
+    rawHttp.defaults.adapter = async (config) => {
+      if (config.url === '/system/auth/refresh-token') {
+        refreshSent.resolve();
+        await finishRefresh.promise;
+        return reply(config, 0, { accessToken: 'rotated-access', refreshToken: 'old-refresh' });
+      }
+      expect(config.url).toBe('/system/auth/logout');
+      revoked.push(String(config.headers.Authorization));
+      if (config.headers.Authorization === 'Bearer old-access') throw new Error('offline');
+      return reply(config, 0, true);
+    };
+    const refresh = request.get('/synthetic/protected', {
+      adapter: async config => reply(config, config.headers.Authorization === 'Bearer old-access' ? 401 : 0, null),
+    }).catch(() => undefined);
+    await refreshSent.promise;
+    const logout = useUserStore(createPinia()).logout();
+    finishRefresh.resolve();
+    expect(await logout).toBe(true);
+    await refresh;
+    expect(getSessionId()).toBeNull();
+    expect(localStorage.getItem(`bf_logout:${owner}`)).toBeNull();
+    expect(revoked).toEqual(['Bearer old-access', 'Bearer rotated-access']);
   });
 });
 

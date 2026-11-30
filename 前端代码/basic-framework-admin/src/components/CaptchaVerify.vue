@@ -8,6 +8,11 @@ import { onBeforeUnmount, ref } from 'vue';
 import { checkCaptchaApi, getCaptchaApi } from '@/api/auth';
 import { encryptCaptchaAes } from '@/utils/captcha-aes';
 
+defineProps<{
+  /** Explicit stacking level, e.g. to open above the full-screen lock overlay. */
+  zIndex?: number;
+}>();
+
 const emit = defineEmits<{
   (e: 'success', payload: { captchaVerification: string }): void;
 }>();
@@ -200,6 +205,8 @@ defineExpose({ show, close });
     title="安全验证"
     width="408px"
     :close-on-click-modal="false"
+    :z-index="zIndex"
+    modal-class="bf-captcha-overlay"
     append-to-body
     @close="detachListeners"
   >

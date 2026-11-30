@@ -29,7 +29,7 @@ import {
 const SM2_KEY_INVALID_CODES = new Set([1_002_000_018, 1_002_003_012]);
 const PASSWORD_CHANGE_REQUIRED_CODE = 1_002_003_013;
 
-function handleBusinessErrorCode(code: number, config?: RetryableRequestConfig): void {
+export function handleBusinessErrorCode(code: number, config?: RetryableRequestConfig): void {
   if (SM2_KEY_INVALID_CODES.has(code) && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('bf:sm2-key-invalid'));
   }
@@ -176,6 +176,24 @@ async function performRefreshTokenWithLock(
     return navigator.locks.request(`bf_token_refresh:${sessionId}`, run);
   }
   return run();
+}
+
+/**
+ * Runs a token replacement for the given login serialized with its refresh rotation
+ * (same Web Lock across tabs; waits for this tab's pending refresh when locks are unavailable).
+ */
+export async function runWithTokenLock(
+  sessionId: string,
+  task: () => string | null,
+): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
+    return navigator.locks.request(`bf_token_refresh:${sessionId}`, () => task());
+  }
+  const pending = refreshes.get(sessionId);
+  if (pending) {
+    await pending.catch(() => null);
+  }
+  return task();
 }
 
 async function performRefreshToken(

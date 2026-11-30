@@ -14,19 +14,44 @@ import {
   type MenuRouteItem,
   smsLoginApi,
   type SmsLoginReq,
+  verifyPasswordLoginApi,
 } from '@/api/auth';
+import { handleBusinessErrorCode, runWithTokenLock } from '@/api/request';
 import { updateUserPasswordApi } from '@/api/system/profile';
 import { encryptPassword } from '@/utils/sm2';
 import {
+  canUnlockSession,
   clearTokens,
   getAccessToken,
   getSessionId,
   type LoginPlatform,
+  loginSession,
   passwordChangeRequiredFlag,
+  platformFromUserType,
   sessionId,
+  sessionLocked,
   setLoginTokens,
+  setLogoutPending,
   setPasswordChangeRequired,
+  setTokens,
+  unlockSession,
 } from '@/utils/token';
+
+/** Identity of the locked login, captured from already loaded state; holds no credential. */
+export interface LockIdentity {
+  owner: string;
+  username: string;
+  userId: string;
+  platform: LoginPlatform;
+}
+
+/** Best-effort server-side revocation of a token pair this tab will not keep. */
+function revokeQuietly(accessToken: string | undefined): void {
+  if (!accessToken) return;
+  void logoutApi(accessToken).catch(() => {
+    // The token expires on its own if revocation fails.
+  });
+}
 
 export const useUserStore = defineStore('user', () => {
   const userInfo = ref<CurrentUserInfo | null>(null);
@@ -35,6 +60,11 @@ export const useUserStore = defineStore('user', () => {
   const menus = ref<MenuRouteItem[]>([]);
   const routesLoaded = ref(false);
   const passwordChangeRequired = passwordChangeRequiredFlag;
+  // A response from a completed unlock cannot open a subsequently re-locked screen.
+  let completedLocks = 0;
+  watch(sessionLocked, (locked) => {
+    if (!locked) completedLocks += 1;
+  }, { flush: 'sync' });
 
   function clearUserState() {
     userInfo.value = null;
@@ -114,6 +144,68 @@ export const useUserStore = defineStore('user', () => {
     return resetState(owner);
   }
 
+  /** Current login's identity for re-verification; null when it cannot be established. */
+  function lockIdentity(): LockIdentity | null {
+    const owner = getSessionId();
+    const user = userInfo.value;
+    if (!owner || !user?.username) return null;
+    if (user.id === undefined || user.id === null || String(user.id) === '') return null;
+    const platform = loginSession.value.platform ?? platformFromUserType(user.userType);
+    if (!platform) return null;
+    return { owner, username: user.username, userId: String(user.id), platform };
+  }
+
+  /**
+   * Unlocks by a regular password login of the same account on the same platform.
+   * The plaintext is only a parameter here and is encrypted immediately. New tokens are
+   * installed (keeping the login ID) and the old pair revoked only while `identity.owner` is
+   * still locked and current. Logout invalidates every pending attempt for that login.
+   */
+  async function unlockByPassword(
+    identity: LockIdentity,
+    plainPassword: string,
+    captchaVerification?: string,
+  ): Promise<void> {
+    const completedAtStart = completedLocks;
+    function assertLockedOwner() {
+      if (!canUnlockSession(identity.owner) || completedLocks !== completedAtStart) {
+        throw new CanceledError('锁屏会话已变化');
+      }
+    }
+    assertLockedOwner();
+    const password = await encryptPassword(plainPassword);
+    assertLockedOwner();
+    const resp = await verifyPasswordLoginApi(
+      { username: identity.username, password, captchaVerification },
+      identity.platform,
+    );
+    const body = resp.data;
+    const issued = body?.code === 0 ? body.data : undefined;
+    if (!issued?.accessToken) {
+      if (typeof body?.code === 'number') handleBusinessErrorCode(body.code);
+      throw new Error(body?.msg || '密码校验失败，请重试');
+    }
+    try {
+      if (String(issued.userId) !== identity.userId) {
+        throw new Error('身份校验失败，请输入当前账号的登录密码');
+      }
+      const previousAccess = await runWithTokenLock(identity.owner, () => {
+        assertLockedOwner();
+        const previous = getAccessToken();
+        if (!setTokens(issued.accessToken, issued.refreshToken, issued.passwordChangeRequired, identity.owner)) {
+          return null;
+        }
+        unlockSession(identity.owner);
+        return previous;
+      });
+      if (previousAccess === null) throw new CanceledError('锁屏会话已变化');
+      if (previousAccess !== issued.accessToken) revokeQuietly(previousAccess);
+    } catch (error) {
+      revokeQuietly(issued.accessToken);
+      throw error;
+    }
+  }
+
   function markRoutesLoaded(loaded: boolean) {
     routesLoaded.value = loaded;
   }
@@ -127,15 +219,25 @@ export const useUserStore = defineStore('user', () => {
 
   async function logout(): Promise<boolean> {
     const startId = getSessionId();
+    if (!startId) return resetState(null);
     const token = getAccessToken();
+    setLogoutPending(startId, true);
     try {
       if (token) {
-        await logoutApi(token);
+        await logoutApi(token).catch(() => undefined);
       }
-    } catch {
-      // 忽略登出接口异常，仍清理发起登出的本地登录态
+      // A refresh that started before logout may have retired the bearer we just sent.
+      const clearOwner = () => {
+        if (getSessionId() !== startId) return null;
+        const current = getAccessToken();
+        return resetState(startId) ? current : null;
+      };
+      const lastAccess = await runWithTokenLock(startId, clearOwner).catch(clearOwner);
+      if (lastAccess && lastAccess !== token) revokeQuietly(lastAccess);
+      return lastAccess !== null;
+    } finally {
+      setLogoutPending(startId, false);
     }
-    return resetState(startId);
   }
 
   return {
@@ -150,6 +252,8 @@ export const useUserStore = defineStore('user', () => {
     fetchPermissionInfo,
     refreshUserInfo,
     changeOwnPassword,
+    lockIdentity,
+    unlockByPassword,
     markRoutesLoaded,
     resetState,
     logout,

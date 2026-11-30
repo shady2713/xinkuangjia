@@ -6,6 +6,8 @@ import com.basicframework.framework.common.util.json.JsonUtils;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -28,30 +30,62 @@ public class ServletUtils {
     private static final int MAX_IP_LITERAL_LENGTH = 45;
     /** 转发头中代理标记的未知地址占位文本。 */
     private static final String UNKNOWN_IP = "unknown";
-    /** 显式配置的可信反向代理网段（IP/CIDR）；为空时回退默认私网代理识别以保持无配置场景兼容。 */
-    private static volatile List<CidrRule> configuredTrustedProxies = List.of();
+    private static final Logger log = LoggerFactory.getLogger(ServletUtils.class);
+
+    /**
+     * 显式配置的可信反向代理网段（IP/CIDR）。
+     * <ul>
+     *     <li>{@code null}：未配置或仅空白，回退默认私网代理识别以保持无配置场景兼容；</li>
+     *     <li>空列表：显式配置但全部条目非法，不信任任何转发来源（fail closed）；</li>
+     *     <li>非空列表：仅白名单内来源视为受信代理。</li>
+     * </ul>
+     */
+    private static volatile List<CidrRule> configuredTrustedProxies = null;
 
     /**
      * 配置受信任反向代理 IP 或 CIDR 白名单（如 {@code 127.0.0.1/32,::1/128,172.16.0.0/12}）。
      * 配置非空时，仅匹配白名单的来源才被视为受信代理，防止内网终端伪造 {@code X-Forwarded-For}。
+     * 非法条目被忽略并输出不含原始值的告警；若显式提供的条目全部非法，则不信任任何转发头。
      *
-     * @param proxies IP 或 CIDR 字符串集合；为空或仅含空白时恢复默认兼容策略
+     * @param proxies IP 或 CIDR 字符串集合；为 null、空或仅含空白时恢复默认兼容策略
      */
     public static void setTrustedProxies(List<String> proxies) {
-        if (proxies == null || proxies.isEmpty()) {
-            configuredTrustedProxies = List.of();
+        List<CidrRule> parsed = new ArrayList<>();
+        List<Integer> invalidPositions = new ArrayList<>();
+        int position = 0;
+        if (proxies != null) {
+            for (String raw : proxies) {
+                if (StrUtil.isBlank(raw)) {
+                    continue;
+                }
+                for (String segment : raw.split(",")) {
+                    if (StrUtil.isBlank(segment)) {
+                        continue;
+                    }
+                    position++;
+                    CidrRule rule = CidrRule.parse(segment.trim());
+                    if (rule != null) {
+                        parsed.add(rule);
+                    } else {
+                        invalidPositions.add(position);
+                    }
+                }
+            }
+        }
+        if (position == 0) {
+            configuredTrustedProxies = null;
             return;
         }
-        List<CidrRule> parsed = new ArrayList<>();
-        for (String raw : proxies) {
-            if (StrUtil.isBlank(raw)) {
-                continue;
-            }
-            for (String segment : raw.split(",")) {
-                CidrRule rule = CidrRule.parse(segment.trim());
-                if (rule != null) {
-                    parsed.add(rule);
-                }
+        if (!invalidPositions.isEmpty()) {
+            // 仅输出数量与序号，不回显原始配置值，避免日志注入与配置泄露
+            if (parsed.isEmpty()) {
+                log.warn("[setTrustedProxies][TRUSTED_PROXIES: all {} configured entries are malformed (positions {}); "
+                                + "no forwarded client IP headers will be trusted]",
+                        position, invalidPositions);
+            } else {
+                log.warn("[setTrustedProxies][TRUSTED_PROXIES: ignored {} of {} malformed entries (positions {}); "
+                                + "valid entries remain in effect]",
+                        invalidPositions.size(), position, invalidPositions);
             }
         }
         configuredTrustedProxies = List.copyOf(parsed);
@@ -407,7 +441,11 @@ public class ServletUtils {
      */
     static boolean isTrustedProxyAddress(String ip) {
         List<CidrRule> rules = configuredTrustedProxies;
-        if (!rules.isEmpty()) {
+        if (rules != null) {
+            // 显式配置：仅白名单匹配；全部条目非法时 rules 为空列表，不信任任何来源
+            if (rules.isEmpty()) {
+                return false;
+            }
             if (!isValidIpLiteral(ip)) {
                 return false;
             }

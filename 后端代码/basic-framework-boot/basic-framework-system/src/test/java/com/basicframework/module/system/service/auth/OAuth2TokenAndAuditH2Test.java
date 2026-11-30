@@ -27,8 +27,15 @@ import com.basicframework.framework.mybatis.core.handler.DefaultDBFieldHandler;
 import com.basicframework.framework.mybatis.core.util.MyBatisUtils;
 import com.basicframework.framework.security.core.LoginUser;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
+import com.basicframework.module.infra.controller.admin.file.vo.file.FilePageReqVO;
+import com.basicframework.module.infra.dal.dataobject.file.FileDO;
+import com.basicframework.module.infra.dal.mysql.file.FileMapper;
 import com.basicframework.module.system.service.sms.SmsCodeService;
 import com.basicframework.module.system.controller.admin.auth.vo.AuthResetPasswordReqVO;
+import com.basicframework.module.system.controller.admin.logger.vo.loginlog.LoginLogPageReqVO;
+import com.basicframework.module.system.controller.admin.logger.vo.operatelog.OperateLogPageReqVO;
+import com.basicframework.module.system.dal.dataobject.logger.OperateLogDO;
+import com.basicframework.module.system.dal.mysql.logger.OperateLogMapper;
 import com.basicframework.module.system.controller.admin.oauth2.vo.token.OAuth2AccessTokenPageReqVO;
 import com.basicframework.module.system.dal.dataobject.logger.LoginLogDO;
 import com.basicframework.module.system.dal.dataobject.oauth2.OAuth2AccessTokenDO;
@@ -80,7 +87,10 @@ import org.springframework.web.context.request.RequestContextHolder;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
+import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +120,8 @@ class OAuth2TokenAndAuditH2Test {
     @Autowired private AdminUserMapper adminUserMapper;
     @Autowired private OAuth2AccessTokenMapper oauth2AccessTokenMapper;
     @Autowired private LoginLogMapper loginLogMapper;
+    @Autowired private OperateLogMapper operateLogMapper;
+    @Autowired private FileMapper fileMapper;
     @Autowired private LoginLogService loginLogService;
     @Autowired private AdminAuthService adminAuthService;
     @Autowired private PermissionCommonApi permissionCommonApi;
@@ -124,7 +136,8 @@ class OAuth2TokenAndAuditH2Test {
         clearContexts();
         reset(permissionCommonApi, permissionService, adminUserService, smsCodeService);
         try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            for (String table : List.of("system_login_log", "system_oauth2_access_token", "system_users", "system_dept")) {
+            for (String table : List.of("system_login_log", "system_operate_log", "infra_file",
+                    "system_oauth2_access_token", "system_users", "system_dept")) {
                 stmt.execute("DELETE FROM " + table);
             }
         }
@@ -281,8 +294,193 @@ class OAuth2TokenAndAuditH2Test {
                 .containsExactlyInAnyOrder("sup_op", "unknown-probe");
     }
 
-    /** 插入测试登录日志。 */
-    private void insertLoginLog(Long userId, String username) {
+    /**
+     * 验证登录/操作日志的列表、详情与看板聚合在归属用户软删前后可见性一致：
+     * 保留的 system_users 行仍参与平台与部门数据权限判定；日志自身软删、跨平台、越权部门、空范围与未归属规则不变。
+     */
+    @Test
+    void historicalLogsKeepScopedVisibilityAfterOwnerSoftDelete() throws Exception {
+        AdminUserDO bizD10 = insertUser("hist_b10", "13900005501", 10L, 0, "business_admin");
+        AdminUserDO bizD20 = insertUser("hist_b20", "13900005502", 20L, 0, "business_admin");
+        AdminUserDO sup = insertUser("hist_sup", "13900005503", 10L, 0, "super_admin");
+        Long b10Login = insertLoginLog(bizD10.getId(), "L-b10");
+        insertLoginLog(bizD20.getId(), "L-b20");
+        Long supLogin = insertLoginLog(sup.getId(), "L-sup");
+        insertLoginLog(0L, "L-none");
+        markRowDeleted("system_login_log", insertLoginLog(bizD10.getId(), "L-b10-removed"));
+        Long b10Op = insertOperateLog(bizD10.getId(), "O-b10");
+        insertOperateLog(bizD20.getId(), "O-b20");
+        insertOperateLog(sup.getId(), "O-sup");
+        insertOperateLog(0L, "O-none");
+        markRowDeleted("system_operate_log", insertOperateLog(bizD10.getId(), "O-b10-removed"));
+        LocalDateTime since = LocalDateTime.now().minusDays(1);
+
+        for (boolean ownersSoftDeleted : new boolean[]{false, true}) {
+            if (ownersSoftDeleted) {
+                softDeleteUser(bizD10.getId());
+                softDeleteUser(sup.getId());
+            }
+            // 业务平台全范围：本平台日志（含已软删归属人），排除超管平台、未归属与自身已软删日志
+            asOperator(9101L, perm(true, Set.of()));
+            assertThat(loginNames("business_admin", false)).containsExactlyInAnyOrder("L-b10", "L-b20");
+            assertThat(operateTypes("business_admin", false)).containsExactlyInAnyOrder("O-b10", "O-b20");
+            assertThat(loginLogMapper.selectRecentByPlatform("business_admin", true, since, 10))
+                    .extracting(LoginLogDO::getUsername).containsExactlyInAnyOrder("L-b10", "L-b20");
+            assertThat(operateLogMapper.selectRecentByPlatform("business_admin", true, since, 10))
+                    .extracting(OperateLogDO::getType).containsExactlyInAnyOrder("O-b10", "O-b20");
+            assertThat(loginTotal("business_admin", since)).isEqualTo(2L);
+            assertThat(operateTotal("business_admin", since)).isEqualTo(2L);
+
+            // 业务平台仅部门 10：已软删归属人仍在范围内可见；跨平台详情不可见
+            asOperator(9102L, perm(false, Set.of(10L)));
+            assertThat(loginNames("business_admin", false)).containsExactly("L-b10");
+            assertThat(loginLogMapper.selectByIdByPlatform(b10Login, "business_admin", false)).isNotNull();
+            assertThat(operateLogMapper.selectByIdByPlatform(b10Op, "business_admin", false)).isNotNull();
+            assertThat(loginLogMapper.selectByIdByPlatform(supLogin, "business_admin", false)).isNull();
+
+            // 业务平台仅部门 20：部门 10 的（已软删）归属人日志越权不可见
+            asOperator(9103L, perm(false, Set.of(20L)));
+            assertThat(loginNames("business_admin", false)).containsExactly("L-b20");
+            assertThat(operateTypes("business_admin", false)).containsExactly("O-b20");
+            assertThat(loginLogMapper.selectByIdByPlatform(b10Login, "business_admin", false)).isNull();
+            assertThat(operateLogMapper.selectByIdByPlatform(b10Op, "business_admin", false)).isNull();
+            assertThat(loginTotal("business_admin", since)).isEqualTo(1L);
+
+            // 空数据范围：一律不可见
+            asOperator(9104L, perm(false, Set.of()));
+            assertThat(loginNames("business_admin", false)).isEmpty();
+            assertThat(operateTypes("business_admin", false)).isEmpty();
+
+            // 超管平台全范围：本平台（含已软删归属人）+ 未归属；不含未归属开关时仅本平台；不可跨平台读取业务日志详情
+            asOperator(9105L, perm(true, Set.of()));
+            assertThat(loginNames("super_admin", true)).containsExactlyInAnyOrder("L-sup", "L-none");
+            assertThat(operateTypes("super_admin", true)).containsExactlyInAnyOrder("O-sup", "O-none");
+            assertThat(loginNames("super_admin", false)).containsExactly("L-sup");
+            assertThat(loginLogMapper.selectByIdByPlatform(b10Login, "super_admin", true)).isNull();
+            assertThat(loginTotal("super_admin", since)).isEqualTo(1L);
+        }
+    }
+
+    /**
+     * 验证文件元数据列表在上传人软删前后可见性一致：保留的 system_users 行仍参与平台与部门数据权限判定，
+     * 文件自身软删、越权部门、空范围与无创建人（仅全范围超管可见）规则不变。
+     */
+    @Test
+    void historicalFileListKeepsScopedVisibilityAfterUploaderSoftDelete() throws Exception {
+        // FileMapper 以 CAST(u.id AS CHAR) 关联 creator；H2 可能将无长度 CHAR 视为 CHAR(1)，故固定单位数用户 ID 以排除方言差异
+        jdbcUpdate("ALTER TABLE system_users ALTER COLUMN id RESTART WITH 1");
+        AdminUserDO bizD10 = insertUser("file_b10", "13900006601", 10L, 0, "business_admin");
+        AdminUserDO bizD20 = insertUser("file_b20", "13900006602", 20L, 0, "business_admin");
+        AdminUserDO sup = insertUser("file_sup", "13900006603", 10L, 0, "super_admin");
+        insertFile(String.valueOf(bizD10.getId()), "f/b10");
+        insertFile(String.valueOf(bizD20.getId()), "f/b20");
+        insertFile(String.valueOf(sup.getId()), "f/sup");
+        insertFile("", "f/none-empty");
+        insertFile(null, "f/none-null");
+        markRowDeleted("infra_file", insertFile(String.valueOf(bizD10.getId()), "f/b10-removed"));
+
+        for (boolean ownersSoftDeleted : new boolean[]{false, true}) {
+            if (ownersSoftDeleted) {
+                softDeleteUser(bizD10.getId());
+                softDeleteUser(sup.getId());
+            }
+            asOperator(9201L, perm(true, Set.of()));
+            assertThat(filePaths("business_admin", false)).containsExactlyInAnyOrder("f/b10", "f/b20");
+            asOperator(9202L, perm(false, Set.of(20L)));
+            assertThat(filePaths("business_admin", false)).containsExactly("f/b20");
+            asOperator(9203L, perm(false, Set.of()));
+            assertThat(filePaths("business_admin", false)).isEmpty();
+            asOperator(9204L, perm(true, Set.of()));
+            assertThat(filePaths("super_admin", true)).containsExactlyInAnyOrder("f/sup", "f/none-empty", "f/none-null");
+            assertThat(filePaths("super_admin", false)).containsExactly("f/sup");
+        }
+    }
+
+    /** 以全新登录身份（避免复用请求级数据权限缓存）切换操作者部门数据范围。 */
+    private void asOperator(Long operatorId, DeptDataPermissionRespDTO scope) {
+        SecurityFrameworkUtils.setLoginUser(adminUser(operatorId), new MockHttpServletRequest());
+        when(permissionCommonApi.getDeptDataPermission(operatorId)).thenReturn(scope);
+    }
+
+    private List<String> loginNames(String platform, boolean includeUnattributed) {
+        return loginLogMapper.selectPageByPlatform(new LoginLogPageReqVO(), platform, includeUnattributed)
+                .getList().stream().map(LoginLogDO::getUsername).toList();
+    }
+
+    private List<String> operateTypes(String platform, boolean includeUnattributed) {
+        return operateLogMapper.selectPageByPlatform(new OperateLogPageReqVO(), platform, includeUnattributed)
+                .getList().stream().map(OperateLogDO::getType).toList();
+    }
+
+    private List<String> filePaths(String platform, boolean includeUnattributed) {
+        return fileMapper.selectPageByPlatform(new FilePageReqVO(), platform, includeUnattributed)
+                .getList().stream().map(FileDO::getPath).toList();
+    }
+
+    private long loginTotal(String platform, LocalDateTime since) {
+        return loginLogMapper.selectDailyStatsByPlatform(platform, "business_admin".equals(platform), since,
+                        LoginResultEnum.SUCCESS.getResult())
+                .stream().mapToLong(LoginLogMapper.DailyLoginStat::getTotalCount).sum();
+    }
+
+    private long operateTotal(String platform, LocalDateTime since) {
+        return operateLogMapper.selectDailyStatsByPlatform(platform, "business_admin".equals(platform), since)
+                .stream().mapToLong(OperateLogMapper.DailyOperateStat::getTotalCount).sum();
+    }
+
+    /** 模拟用户软删：仅标记逻辑删除，保留用户行（与 deleted_tag 唯一性约定一致）。 */
+    private void softDeleteUser(Long userId) throws Exception {
+        jdbcUpdate("UPDATE system_users SET deleted = 1, deleted_tag = id WHERE id = ?", userId);
+    }
+
+    /** 将指定测试表中的记录本身标记为逻辑删除（表名仅来自测试常量）。 */
+    private void markRowDeleted(String table, Long id) throws Exception {
+        jdbcUpdate("UPDATE " + table + " SET deleted = 1 WHERE id = ?", id);
+    }
+
+    /** 插入合成操作日志，以 type 作为断言标识。 */
+    private Long insertOperateLog(Long userId, String type) throws Exception {
+        return jdbcInsert("INSERT INTO system_operate_log (user_id, user_type, type, sub_type, biz_id)"
+                + " VALUES (?, ?, ?, 'junit', 0)", userId, UserTypeEnum.ADMIN.getValue(), type);
+    }
+
+    /** 插入合成文件元数据，creator 可为 null / 空串以覆盖未归属规则。 */
+    private Long insertFile(String creator, String path) throws Exception {
+        return jdbcInsert("INSERT INTO infra_file (name, path, url, type, size, creator) VALUES (?, ?, ?, ?, ?, ?)",
+                "synthetic.txt", path, "synthetic://" + path, "text/plain", 1L, creator);
+    }
+
+    private Long jdbcInsert(String sql, Object... args) throws Exception {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            bind(ps, args);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    private void jdbcUpdate(String sql, Object... args) throws Exception {
+        try (Connection c = dataSource.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+            bind(ps, args);
+            ps.executeUpdate();
+        }
+    }
+
+    private static void bind(PreparedStatement ps, Object... args) throws Exception {
+        for (int i = 0; i < args.length; i++) {
+            if (args[i] == null) {
+                ps.setNull(i + 1, Types.VARCHAR);
+            } else {
+                ps.setObject(i + 1, args[i]);
+            }
+        }
+    }
+
+    /** 插入测试登录日志并返回主键。 */
+    private Long insertLoginLog(Long userId, String username) {
         LoginLogDO log = new LoginLogDO();
         log.setLogType(LoginLogTypeEnum.LOGIN_USERNAME.getType());
         log.setTraceId("");
@@ -293,6 +491,7 @@ class OAuth2TokenAndAuditH2Test {
         log.setUserIp("127.0.0.1");
         log.setUserAgent("junit");
         loginLogMapper.insert(log);
+        return log.getId();
     }
 
     /** 插入测试用户。 */
@@ -362,6 +561,14 @@ class OAuth2TokenAndAuditH2Test {
                 s.execute("CREATE TABLE system_login_log (id BIGINT AUTO_INCREMENT PRIMARY KEY, log_type INT NOT NULL, trace_id VARCHAR(64) NOT NULL DEFAULT '',"
                         + " user_id BIGINT NOT NULL DEFAULT 0, user_type SMALLINT NOT NULL DEFAULT 0, username VARCHAR(50) NOT NULL DEFAULT '',"
                         + " result SMALLINT NOT NULL, user_ip VARCHAR(50) NOT NULL, user_agent VARCHAR(512) NOT NULL, " + auditCols + ")");
+                s.execute("CREATE TABLE system_operate_log (id BIGINT AUTO_INCREMENT PRIMARY KEY, trace_id VARCHAR(64) NOT NULL DEFAULT '',"
+                        + " user_id BIGINT NOT NULL DEFAULT 0, user_type SMALLINT NOT NULL DEFAULT 0, type VARCHAR(50) NOT NULL,"
+                        + " sub_type VARCHAR(50) NOT NULL, biz_id BIGINT NOT NULL, action VARCHAR(2000) NOT NULL DEFAULT '',"
+                        + " extra VARCHAR(2000) NOT NULL DEFAULT '', request_method VARCHAR(16) DEFAULT '', request_url VARCHAR(255) DEFAULT '',"
+                        + " user_ip VARCHAR(50), user_agent VARCHAR(512), " + auditCols + ")");
+                s.execute("CREATE TABLE infra_file (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(256), path VARCHAR(512) NOT NULL,"
+                        + " url VARCHAR(1024) NOT NULL, type VARCHAR(128), size BIGINT NOT NULL,"
+                        + " deleted_tag BIGINT NOT NULL DEFAULT 0, " + auditCols + ")");
             }
             return ds;
         }
@@ -389,7 +596,8 @@ class OAuth2TokenAndAuditH2Test {
             gc.getDbConfig().setLogicDeleteValue("1");
             gc.getDbConfig().setLogicNotDeleteValue("0");
             GlobalConfigUtils.setGlobalConfig(cfg, gc);
-            for (Class<?> m : List.of(DeptMapper.class, AdminUserMapper.class, OAuth2AccessTokenMapper.class, LoginLogMapper.class)) {
+            for (Class<?> m : List.of(DeptMapper.class, AdminUserMapper.class, OAuth2AccessTokenMapper.class, LoginLogMapper.class,
+                    OperateLogMapper.class, FileMapper.class)) {
                 cfg.addMapper(m);
             }
             return new MybatisSqlSessionFactoryBuilder().build(cfg);
@@ -403,6 +611,10 @@ class OAuth2TokenAndAuditH2Test {
         @Bean OAuth2AccessTokenMapper oauth2AccessTokenMapper(SqlSessionTemplate t) { return t.getMapper(OAuth2AccessTokenMapper.class); }
         /** 注册 LoginLogMapper。 */
         @Bean LoginLogMapper loginLogMapper(SqlSessionTemplate t) { return t.getMapper(LoginLogMapper.class); }
+        /** 注册 OperateLogMapper。 */
+        @Bean OperateLogMapper operateLogMapper(SqlSessionTemplate t) { return t.getMapper(OperateLogMapper.class); }
+        /** 注册 FileMapper。 */
+        @Bean FileMapper fileMapper(SqlSessionTemplate t) { return t.getMapper(FileMapper.class); }
         /** 注册 Mock 权限 API。 */
         @Bean PermissionCommonApi permissionCommonApi() { return mock(PermissionCommonApi.class); }
         /** 注册 Mock 权限服务（供登录日志服务判定操作者数据范围）。 */

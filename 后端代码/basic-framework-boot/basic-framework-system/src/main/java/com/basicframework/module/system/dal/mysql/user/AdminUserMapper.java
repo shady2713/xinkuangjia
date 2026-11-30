@@ -8,6 +8,8 @@ import com.basicframework.module.system.controller.admin.user.vo.user.UserPageRe
 import com.basicframework.module.system.dal.dataobject.user.AdminUserDO;
 import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 import java.util.Collection;
 import java.util.List;
@@ -126,6 +128,17 @@ public interface AdminUserMapper extends BaseMapperX<AdminUserDO> {
                 .eq(AdminUserDO::getId, id)
                 .select(AdminUserDO::getId, AdminUserDO::getUserType));
     }
+
+    /**
+     * 按主键读取资源归属判定所需的最小投影（含已软删除的保留行），用于区分“真实缺失”与“已删除墓碑”。
+     *
+     * <p>显式绕过逻辑删除过滤，只读取 id、user_type、dept_id、deleted 四列，绝不加载密码等凭据或联系方式。</p>
+     *
+     * @param id 用户主键
+     * @return 仅含上述四个字段的用户投影；物理行不存在时返回 null
+     */
+    @Select("SELECT id, user_type, dept_id, deleted FROM system_users WHERE id = #{id}")
+    AdminUserDO selectOwnerProjectionByIdIncludingDeleted(@Param("id") Long id);
 
     /**
      * 按主键加排他行锁查询用户，用于与改密、停用、删除及令牌刷新串行化，遵循 system_users -> refresh_token -> access_token 锁序。

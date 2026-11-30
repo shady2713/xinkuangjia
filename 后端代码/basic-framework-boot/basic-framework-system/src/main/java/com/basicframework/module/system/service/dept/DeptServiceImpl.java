@@ -281,7 +281,8 @@ public class DeptServiceImpl implements DeptService {
      * @param dept 目标部门
      */
     private void validateDeptPlatform(DeptDO dept) {
-        if (dept == null || StrUtil.isBlank(dept.getRoleType())) {
+        // 不存在的部门由调用方自行处理；历史空 role_type 不再跳过，交由 isSame 按业务平台兜底比较
+        if (dept == null) {
             return;
         }
         Long operatorId = SecurityFrameworkUtils.getLoginUserId();

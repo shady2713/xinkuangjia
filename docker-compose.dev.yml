@@ -6,7 +6,7 @@ name: basic-framework-dev
 
 services:
   mysql:
-    image: mysql:8.0.46
+    image: mysql:8.0.46@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
     restart: unless-stopped
     command:
       - --character-set-server=utf8mb4
@@ -30,7 +30,7 @@ services:
       retries: 20
 
   redis:
-    image: redis:7.4.10-alpine
+    image: redis:7.4.10-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
     restart: unless-stopped
     command:
       - /bin/sh
