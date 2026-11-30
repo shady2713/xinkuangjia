@@ -10,6 +10,7 @@ const SESSION_KEY = 'bf_session';
  * key, so an old tab dropping its marker cannot race a new login's marker on a shared key.
  */
 const LOCK_KEY_PREFIX = 'bf_lock:';
+const LOGOUT_KEY_PREFIX = 'bf_logout:';
 const LEGACY_ACCESS_KEY = 'bf_access_token';
 const LEGACY_REFRESH_KEY = 'bf_refresh_token';
 const LEGACY_PASSWORD_CHANGE_KEY = 'bf_password_change_required';
@@ -235,6 +236,18 @@ export function isSessionLocked(): boolean {
   return sessionLocked.value;
 }
 
+/** Visible synchronously to unlocks in every tab while the logout request is pending. */
+export function setLogoutPending(owner: string, pending: boolean): void {
+  const key = LOGOUT_KEY_PREFIX + owner;
+  if (pending) localStorage.setItem(key, owner);
+  else localStorage.removeItem(key);
+}
+
+export function canUnlockSession(owner: string): boolean {
+  return isSessionLocked() && session.value.sessionId === owner
+    && localStorage.getItem(LOGOUT_KEY_PREFIX + owner) === null;
+}
+
 /**
  * Locks the given login in every tab sharing it. A legacy record whose ID is tab-local is first
  * persisted with that ID, so the marker survives reload and binds same-session tabs.
@@ -325,6 +338,7 @@ export function setLoginTokens(
   });
   // The replaced login's lock is meaningless now; a marker naming any other login is kept.
   removeLockMarkerFor(previousId);
+  if (previousId) setLogoutPending(previousId, false);
   return true;
 }
 
@@ -359,5 +373,6 @@ export function clearTokens(expectedSessionId?: string | null): boolean {
   applySession(EMPTY_SESSION);
   // Only the signed-out login's own marker is dropped, after the session itself is gone.
   removeLockMarkerFor(clearedId);
+  if (clearedId) setLogoutPending(clearedId, false);
   return true;
 }

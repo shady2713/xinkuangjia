@@ -106,7 +106,7 @@ class TokenAuthenticationFilterTest {
     }
 
     /**
-     * 验证访问令牌的用户类型与当前 API 前缀不匹配时立即拦截并返回 403 JSON 响应。
+     * 验证用户类型不匹配时拦截请求，返回 HTTP 200 和 JSON 业务码 403。
      */
     @Test
     void writesForbiddenResponseWhenUserTypeMismatchesEndpoint() throws Exception {
@@ -130,6 +130,7 @@ class TokenAuthenticationFilterTest {
         filter.doFilter(request, response, chain);
 
         assertThat(SecurityFrameworkUtils.getLoginUser()).isNull();
+        assertThat(response.getStatus()).isEqualTo(200);
         assertThat(response.getContentAsString()).contains(String.valueOf(FORBIDDEN.getCode()));
         verify(exceptionHandler).allExceptionHandler(eq(request), any(AccessDeniedException.class));
         verify(chain, never()).doFilter(any(), any());

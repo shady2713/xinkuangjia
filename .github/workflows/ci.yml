@@ -217,6 +217,7 @@ jobs:
           verified_sha=none
           seed_generator_status=none
           seed_import_status=none
+          captcha_acceptance=not_run
           cleanup_status=not_run
           rm -f "$diag_file" "$stage_file"
 
@@ -229,6 +230,7 @@ jobs:
               middleware) msg="start MySQL and Redis" ;;
               dictionary_migration) msg="verify legacy dictionary migration" ;;
               seed) msg="import synthetic fixture" ;;
+              captcha_acceptance) msg="verify CAPTCHA-enabled login" ;;
               backend_start) msg="start backend" ;;
               backend_readiness) msg="wait for backend readiness" ;;
               frontend_start) msg="start frontend" ;;
@@ -372,6 +374,7 @@ jobs:
               echo "head_sha=$verified_sha"
               echo "seed_generator_status=$seed_generator_status"
               echo "seed_import_status=$seed_import_status"
+              echo "captcha_acceptance=$captcha_acceptance"
               echo "cleanup=$cleanup_status"
               log_section seed "$seed_log" seed_markers
               log_section backend "$backend_log" backend_markers
@@ -387,6 +390,12 @@ jobs:
             set +e
             last_stage=$stage
             failed_stage=none
+            if (( rc == 0 )) && [[ "$captcha_acceptance" == failed ]]; then
+              primary_rc=1
+              rc=1
+              stage=captcha_acceptance
+              failure_kind=acceptance_failed
+            fi
             if (( rc != 0 )); then
               failed_stage=$stage
               [[ "$failure_kind" != none ]] || failure_kind=command_failed
@@ -469,6 +478,24 @@ jobs:
             exit 1
           fi
 
+          enter_stage captcha_acceptance
+          captcha_it=com.basicframework.server.CaptchaLoginSmokeIT
+          report="$BACKEND_DIR/basic-framework-server/target/surefire-reports/TEST-$captcha_it.xml"
+          rm -f "$report"
+          # Other reactor modules have no matching test. Require one fresh, passing server result.
+          # Keep authentication output out of CI logs and allow the independent browser suite to run.
+          if SMOKE_CAPTCHA_ACCEPTANCE=true timeout -k 15s 4m mvn -B -ntp -f "$BACKEND_DIR/pom.xml" -pl basic-framework-server -am \
+              -Dtest="$captcha_it" -Dsurefire.failIfNoSpecifiedTests=false test >/dev/null 2>&1 \
+              && python3 -c 'import sys, xml.etree.ElementTree as ET
+          suite = ET.parse(sys.argv[1]).getroot()
+          sys.exit([suite.get(k) for k in ("tests", "failures", "errors", "skipped")] != ["1", "0", "0", "0"])' \
+              "$report" 2>/dev/null; then
+            captcha_acceptance=passed
+          else
+            captcha_acceptance=failed
+          fi
+          echo "CAPTCHA acceptance $captcha_acceptance"
+
           enter_stage backend_start
           (cd "$BACKEND_DIR" && exec java -jar basic-framework-server/target/basic-framework-server.jar \
             --server.address=127.0.0.1 --basic-framework.captcha.enable=false) >"$backend_log" 2>&1 &
@@ -526,7 +553,7 @@ jobs:
                 failure|cancelled)
                   recorded=$(head -n 1 "$RUNNER_TEMP/smoke-stage" 2>/dev/null || true)
                   case "$recorded" in
-                    prepare|backend_build|environment|middleware|dictionary_migration|seed|backend_start|backend_readiness|frontend_start|frontend_readiness|browser|cleanup)
+                    prepare|backend_build|environment|middleware|dictionary_migration|seed|captcha_acceptance|backend_start|backend_readiness|frontend_start|frontend_readiness|browser|cleanup)
                       failed_stage=$recorded ;;
                     *) failed_stage=smoke_unknown ;;
                   esac

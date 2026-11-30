@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import urlparse
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 STEPS = []
@@ -111,6 +111,11 @@ def denied(resp, codes):
     check(code in codes, f"expected denial {sorted(codes)}, got code {code}")
 
 
+def denied_json(resp, status, code):
+    check(resp.status == status, f"expected HTTP {status}")
+    check(resp.json().get("code") == code, f"expected business code {code}")
+
+
 def ui_login(page, username, password, *, path="/login"):
     if path is not None:
         page.goto(path)
@@ -166,7 +171,8 @@ def run(p, browser, pwd, new_pwd):
         old = store(page, "accessToken")
         check(peer_synced(page, peer)[2] is True, "peer tab missed forced-change flag")
     with step("forced-change-denies-role-page"):
-        denied(call(page.request, "GET", "/admin-api/system/role/page", old, params={"pageNo": 1, "pageSize": 10}), {403})
+        denied_json(call(page.request, "GET", "/admin-api/system/role/page", old,
+                         params={"pageNo": 1, "pageSize": 10}), 403, 1_002_003_013)
     with step("manual-refresh-revokes-old-access"):
         data = ok(call(page.request, "POST", "/admin-api/system/auth/refresh-token", data={"refreshToken": store(page, "refreshToken")}))
         check(data["accessToken"] != old, "access token not rotated")
@@ -231,10 +237,11 @@ def run(p, browser, pwd, new_pwd):
                     params={"id": file_id}), {SIGNING_UNSUPPORTED})
     with step("anonymous-download-denied"):
         anon = p.request.new_context()
-        denied(call(anon, "GET", "/admin-api/infra/file/private/content", params={"id": file_id}), {401})
+        denied_json(call(anon, "GET", "/admin-api/infra/file/private/content", params={"id": file_id}), 200, 401)
         anon.dispose()
     with step("member-download-denied"):
-        denied(call(page.request, "GET", "/admin-api/infra/file/private/content", member, params={"id": file_id}), {FILE_DENIED})
+        denied_json(call(page.request, "GET", "/admin-api/infra/file/private/content", member,
+                         params={"id": file_id}), 200, FILE_DENIED)
 
     ctx.close()
     ctx, page = new_page()
@@ -266,8 +273,17 @@ def run(p, browser, pwd, new_pwd):
         sid = store(page, "sessionId")
         check(sid is not None, "business session id missing")
         own_lock = {f"bf_lock:{sid}": sid}
+        draft = ctx.new_page()
+        draft.goto("/profile")
+        draft.evaluate("() => { window.__smokePeer = 1; }")
+        nickname = draft.get_by_role("textbox", name="用户昵称")
+        expect(nickname).to_have_value("Smoke Member")
+        nickname.fill("Unsaved smoke nickname")
+        expect(nickname).to_have_value("Unsaved smoke nickname")
         lock_via_menu(page)
         assert_locked(page)
+        assert_locked(draft)
+        nickname.wait_for(state="detached")
         check(page.evaluate(LOCKS_JS) == own_lock, "lock marker not scoped to the current session")
     with step("locked-blocks-background-and-shortcuts"):
         page.keyboard.press("Alt+KeyQ")
@@ -304,6 +320,10 @@ def run(p, browser, pwd, new_pwd):
         check(page.evaluate(LOCKS_JS) == {}, "lock marker kept after unlock")
         peer_synced(page, peer)
         assert_unlocked(peer)
+        peer_synced(page, draft)
+        assert_unlocked(draft)
+        expect(nickname).to_have_value("Smoke Member")
+        draft.close()
     with step("relock-then-logout-from-lock-screen"):
         lock_via_menu(page)
         assert_locked(page)

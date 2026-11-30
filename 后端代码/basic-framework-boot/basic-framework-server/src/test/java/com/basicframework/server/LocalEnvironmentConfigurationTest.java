@@ -108,6 +108,7 @@ class LocalEnvironmentConfigurationTest {
         FileStorageProperties localProps = Binder.get(localEnv)
                 .bind("basic-framework.file", FileStorageProperties.class).get();
         assertFalse(localProps.isAliyunOss());
+        assertTrue(localProps.isPublicAccess());
         assertTrue(localProps.isProviderValid());
         assertTrue(localProps.isAliyunOssConfigComplete());
 
@@ -117,6 +118,7 @@ class LocalEnvironmentConfigurationTest {
         FileStorageProperties incompleteOss = Binder.get(ossEnv)
                 .bind("basic-framework.file", FileStorageProperties.class).get();
         assertTrue(incompleteOss.isAliyunOss());
+        assertFalse(incompleteOss.isPublicAccess());
         assertFalse(incompleteOss.isAliyunOssConfigComplete());
     }
 

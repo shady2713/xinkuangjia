@@ -292,12 +292,13 @@ async function handleUnlock(
   captchaVerification: string | undefined,
   done: (error?: string) => void,
 ) {
+  const owner = sessionId.value;
   if (!userStore.userInfo) {
     // Identity may be missing after a transient bootstrap failure; reload it with the current session.
     await userStore.refreshUserInfo().catch(() => undefined);
   }
   const identity = userStore.lockIdentity();
-  if (!identity) {
+  if (!identity || identity.owner !== owner) {
     done('无法确认当前登录账号，请返回登录后重新进入');
     return;
   }
