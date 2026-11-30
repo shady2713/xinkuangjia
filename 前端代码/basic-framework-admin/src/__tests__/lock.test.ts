@@ -12,7 +12,6 @@ import {
 } from '@/utils/token';
 
 const SESSION_KEY = 'bf_session';
-const LEGACY_LOCK_KEY = 'bf_lock';
 const lockKey = (id: string) => `bf_lock:${id}`;
 
 /** Writes storage the way another tab would and delivers the resulting StorageEvent here. */
@@ -26,7 +25,7 @@ function lockKeys(): string[] {
   const keys: string[] = [];
   for (let i = 0; i < localStorage.length; i += 1) {
     const k = localStorage.key(i);
-    if (k !== null && (k === LEGACY_LOCK_KEY || k.startsWith('bf_lock:'))) keys.push(k);
+    if (k !== null && k.startsWith('bf_lock:')) keys.push(k);
   }
   return keys.sort();
 }
@@ -106,8 +105,6 @@ describe('session-scoped screen lock', () => {
 
     peerWrite(lockKey('0'.repeat(32)), '0'.repeat(32));
     peerWrite(lockKey(id), 'not-the-id');
-    // The old global key written after load is never read.
-    peerWrite(LEGACY_LOCK_KEY, id);
     expect(app.isLockScreen).toBe(false);
     expect(isSessionLocked()).toBe(false);
     expect(unlockSession('f'.repeat(32))).toBe(false);
@@ -182,35 +179,17 @@ describe('session-scoped screen lock', () => {
     expect(app.isLockScreen).toBe(true);
     expect(localStorage.getItem(lockKey(id))).toBe(id);
   });
-});
 
-describe('legacy global lock marker migration', () => {
-  afterEach(() => {
-    vi.resetModules();
-    localStorage.clear();
-  });
+  it('locking a deployed ID-less auth snapshot first persists its tab-local ID unchanged otherwise', () => {
+    const legacy = { accessToken: 'la', refreshToken: 'lr', passwordChangeRequired: false };
+    peerWrite(SESSION_KEY, JSON.stringify(legacy));
+    const id = getSessionId();
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
 
-  async function loadWith(sessionId: string, legacy: string) {
-    localStorage.clear();
-    localStorage.setItem(SESSION_KEY, JSON.stringify({
-      accessToken: 'a', refreshToken: 'r', passwordChangeRequired: false, sessionId,
-    }));
-    localStorage.setItem(LEGACY_LOCK_KEY, legacy);
-    vi.resetModules();
-    return import('@/utils/token');
-  }
-
-  it('carries a marker naming the current session over to its scoped key', async () => {
-    const id = 'a'.repeat(32);
-    const token = await loadWith(id, id);
-    expect(token.isSessionLocked()).toBe(true);
-    expect(localStorage.getItem(LEGACY_LOCK_KEY)).toBeNull();
-    expect(localStorage.getItem(lockKey(id))).toBe(id);
-  });
-
-  it('drops a stale marker without locking', async () => {
-    const token = await loadWith('a'.repeat(32), 'b'.repeat(32));
-    expect(token.isSessionLocked()).toBe(false);
-    expect(lockKeys()).toEqual([]);
+    expect(useAppStore().lockScreen()).toBe(true);
+    expect(JSON.parse(localStorage.getItem(SESSION_KEY) as string)).toEqual({ ...legacy, sessionId: id });
+    expect(getSessionId()).toBe(id);
+    expect(lockKeys()).toEqual([lockKey(id as string)]);
+    expect(isSessionLocked()).toBe(true);
   });
 });

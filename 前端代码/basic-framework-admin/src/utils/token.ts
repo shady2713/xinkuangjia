@@ -10,8 +10,6 @@ const SESSION_KEY = 'bf_session';
  * key, so an old tab dropping its marker cannot race a new login's marker on a shared key.
  */
 const LOCK_KEY_PREFIX = 'bf_lock:';
-/** Pre-scoping single global marker; migrated once at load, never written. */
-const LEGACY_LOCK_KEY = 'bf_lock';
 const LEGACY_ACCESS_KEY = 'bf_access_token';
 const LEGACY_REFRESH_KEY = 'bf_refresh_token';
 const LEGACY_PASSWORD_CHANGE_KEY = 'bf_password_change_required';
@@ -165,26 +163,6 @@ function readLockMarker(id: string | null): string | null {
     return null;
   }
 }
-
-/**
- * One-time upgrade of the old global marker: it is carried over only when it names the persisted
- * current login, otherwise it is stale and simply dropped. Lock state only; auth storage untouched.
- */
-function migrateLegacyLockMarker(): void {
-  try {
-    const legacy = localStorage.getItem(LEGACY_LOCK_KEY);
-    if (legacy === null) return;
-    const currentId = session.value.sessionId;
-    if (legacy && currentId === legacy) {
-      localStorage.setItem(lockKeyFor(legacy), legacy);
-    }
-    localStorage.removeItem(LEGACY_LOCK_KEY);
-  } catch {
-    // storage unavailable: nothing to migrate
-  }
-}
-
-migrateLegacyLockMarker();
 
 /** Login ID whose own marker was last read as present; null when the current login is unlocked. */
 const lockMarker = shallowRef<string | null>(readLockMarker(session.value.sessionId));
