@@ -115,6 +115,93 @@ class DeptServiceImplSecurityTest {
                         ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
     }
 
+    /** 验证历史 NULL role_type 部门按业务平台兜底，业务平台管理员可正常查询。 */
+    @Test
+    void getDeptAllowsBusinessAccessToLegacyNullRoleType() {
+        assertLegacyDeptVisibleToBusiness(null);
+    }
+
+    /** 验证历史空串 role_type 部门按业务平台兜底，业务平台管理员可正常查询。 */
+    @Test
+    void getDeptAllowsBusinessAccessToLegacyEmptyRoleType() {
+        assertLegacyDeptVisibleToBusiness("");
+    }
+
+    /** 验证历史 NULL role_type 部门对新管理平台管理员隔离。 */
+    @Test
+    void getDeptRejectsSuperAccessToLegacyNullRoleType() {
+        assertLegacyDeptHiddenFromSuper(null);
+    }
+
+    /** 验证历史空串 role_type 部门对新管理平台管理员隔离。 */
+    @Test
+    void getDeptRejectsSuperAccessToLegacyEmptyRoleType() {
+        assertLegacyDeptHiddenFromSuper("");
+    }
+
+    /** 验证显式同平台（新管理平台）部门查询正常放行。 */
+    @Test
+    void getDeptAllowsExplicitSamePlatformAccess() {
+        setLoginUser(20L);
+        DeptDO superDept = new DeptDO();
+        superDept.setId(1L);
+        superDept.setRoleType(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+        when(deptMapper.selectById(1L)).thenReturn(superDept);
+        when(adminUserServiceProvider.getIfAvailable()).thenReturn(adminUserService);
+        when(adminUserService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+
+        assertThat(deptService.getDept(1L)).isSameAs(superDept);
+    }
+
+    /** 验证不存在的部门仍返回 null，且不触发平台校验。 */
+    @Test
+    void getDeptReturnsNullForMissingDept() {
+        when(deptMapper.selectById(404L)).thenReturn(null);
+
+        assertThat(deptService.getDept(404L)).isNull();
+        verify(adminUserServiceProvider, never()).getIfAvailable();
+    }
+
+    /** 验证历史空归属部门在无登录用户时也按失败关闭处理。 */
+    @Test
+    void getDeptRejectsLegacyDeptWithoutLoginUser() {
+        DeptDO legacyDept = new DeptDO();
+        legacyDept.setId(2L);
+        legacyDept.setRoleType(null);
+        when(deptMapper.selectById(2L)).thenReturn(legacyDept);
+
+        assertThatThrownBy(() -> deptService.getDept(2L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+    }
+
+    private void assertLegacyDeptVisibleToBusiness(String legacyRoleType) {
+        setLoginUser(20L);
+        DeptDO legacyDept = new DeptDO();
+        legacyDept.setId(2L);
+        legacyDept.setRoleType(legacyRoleType);
+        when(deptMapper.selectById(2L)).thenReturn(legacyDept);
+        when(adminUserServiceProvider.getIfAvailable()).thenReturn(adminUserService);
+        when(adminUserService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+
+        assertThat(deptService.getDept(2L)).isSameAs(legacyDept);
+        verify(adminUserService).getLoginUserTypeOrDefault();
+    }
+
+    private void assertLegacyDeptHiddenFromSuper(String legacyRoleType) {
+        setLoginUser(30L);
+        DeptDO legacyDept = new DeptDO();
+        legacyDept.setId(2L);
+        legacyDept.setRoleType(legacyRoleType);
+        when(deptMapper.selectById(2L)).thenReturn(legacyDept);
+        when(adminUserServiceProvider.getIfAvailable()).thenReturn(adminUserService);
+        when(adminUserService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+
+        assertThatThrownBy(() -> deptService.getDept(2L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+    }
+
     /** 设置当前线程登录用户。 */
     private static void setLoginUser(Long userId) {
         LoginUser loginUser = new LoginUser();
