@@ -25,7 +25,7 @@ jobs:
       run:
         working-directory: 后端代码/basic-framework-boot
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.EXPECTED_SHA }}
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
           expected=$(git rev-parse --verify "$EXPECTED_SHA^{commit}") || { echo "::error::expected commit not available"; exit 1; }
           [[ "$(git rev-parse HEAD)" == "$expected" ]] || { echo "::error::checkout is not the expected commit"; exit 1; }
           echo "Checked out commit $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
@@ -55,7 +55,7 @@ jobs:
       run:
         working-directory: 前端代码/basic-framework-admin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.EXPECTED_SHA }}
           persist-credentials: false
@@ -67,10 +67,10 @@ jobs:
           echo "Checked out commit $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - name: Check documentation links
         run: python3 "$GITHUB_WORKSPACE/scripts/check-doc-links.py"
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 10.28.2
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "22"
           cache: pnpm
@@ -88,7 +88,7 @@ jobs:
     name: secrets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           ref: ${{ env.EXPECTED_SHA }}
@@ -162,23 +162,23 @@ jobs:
       SMOKE_REPORT_FILE: smoke-trace.json
       SMOKE_DIAGNOSTICS_FILE: smoke-diagnostics.txt
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         id: checkout
         with:
           ref: ${{ env.EXPECTED_SHA }}
           persist-credentials: false
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         id: setup_java
         with:
           distribution: temurin
           java-version: "17"
           cache: maven
           cache-dependency-path: 后端代码/basic-framework-boot/**/pom.xml
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         id: setup_pnpm
         with:
           version: 10.28.2
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         id: setup_node
         with:
           node-version: "22"
@@ -556,7 +556,7 @@ jobs:
 
       - name: Upload sanitized smoke trace
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: smoke-trace
           path: |
