@@ -157,6 +157,14 @@ public interface AdminUserService {
     AdminUserDO lockAndGetUser(Long id);
 
     /**
+     * 忽略数据权限读取资源归属判定用的最小用户投影（包含已软删除的保留行），仅供内部授权使用，不对外暴露。
+     *
+     * @param id 用户编号
+     * @return 仅含 id、userType、deptId、deleted 的投影；物理行不存在或 id 为空时返回 {@code null}
+     */
+    AdminUserDO getOwnerProjectionIncludingDeleted(Long id);
+
+    /**
      * 查询当前管理平台可访问的用户。
      *
      * @param id 用户编号

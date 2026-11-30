@@ -547,6 +547,14 @@ public class AdminUserServiceImpl implements AdminUserService {
         return DataPermissionUtils.executeIgnore(() -> userMapper.selectByIdForUpdate(id));
     }
 
+    @Override
+    public AdminUserDO getOwnerProjectionIncludingDeleted(Long id) {
+        if (id == null) {
+            return null;
+        }
+        return DataPermissionUtils.executeIgnore(() -> userMapper.selectOwnerProjectionByIdIncludingDeleted(id));
+    }
+
     /**
      * 获取用户类型OrDefault。
      *

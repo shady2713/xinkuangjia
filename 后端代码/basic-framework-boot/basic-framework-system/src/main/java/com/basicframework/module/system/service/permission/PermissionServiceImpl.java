@@ -296,7 +296,7 @@ public class PermissionServiceImpl implements PermissionService {
         }
         AdminUserDO creatorUser = DataPermissionUtils.executeIgnore(() -> userService.getUser(creatorId));
         if (creatorUser == null) {
-            return operatorIsSuperAll;
+            return canManageInactiveCreatorResource(creatorId, operatorPlatform, operatorIsSuperAll);
         }
         if (!AdminPlatformTypeEnum.isSame(creatorUser.getUserType(), operatorPlatform)) {
             return false;
@@ -320,6 +320,33 @@ public class PermissionServiceImpl implements PermissionService {
             return true;
         }
         return Boolean.TRUE.equals(operatorPerm.getSelf()) && Objects.equals(operatorId, creatorId);
+    }
+
+    /**
+     * 判定活跃用户查询不到的创建者资源：区分物理缺失与软删除保留墓碑。
+     *
+     * <ul>
+     *     <li>物理行不存在：沿用原有无归属兜底，仅新管理平台全部数据范围操作者可管理；</li>
+     *     <li>软删除墓碑：删除时其角色授权已被移除，不能再按原角色/部门比对，因此保持原有受限授权
+     *     （新管理平台全部数据范围操作者），并额外要求墓碑所属平台与操作者一致，防止跨平台穿透；</li>
+     *     <li>行存在且未删除却无法按活跃用户读取（并发等异常状态）：fail-closed 拒绝。</li>
+     * </ul>
+     *
+     * @param creatorId          已解析的创建者编号
+     * @param operatorPlatform   操作者所属平台
+     * @param operatorIsSuperAll 操作者是否为新管理平台且具备全部数据范围
+     * @return 允许管理时返回 true
+     */
+    private boolean canManageInactiveCreatorResource(long creatorId, String operatorPlatform,
+                                                     boolean operatorIsSuperAll) {
+        AdminUserDO retained = userService.getOwnerProjectionIncludingDeleted(creatorId);
+        if (retained == null) {
+            return operatorIsSuperAll;
+        }
+        if (!Boolean.TRUE.equals(retained.getDeleted())) {
+            return false;
+        }
+        return operatorIsSuperAll && AdminPlatformTypeEnum.isSame(retained.getUserType(), operatorPlatform);
     }
 
     // ========== 角色-菜单的相关方法  ==========
