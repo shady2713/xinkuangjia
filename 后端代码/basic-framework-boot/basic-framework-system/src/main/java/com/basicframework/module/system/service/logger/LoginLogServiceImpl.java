@@ -15,6 +15,7 @@ import com.basicframework.module.system.dal.mysql.user.AdminUserMapper;
 import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import com.basicframework.module.system.service.permission.PermissionService;
 import jakarta.annotation.Resource;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -38,8 +39,11 @@ public class LoginLogServiceImpl implements LoginLogService {
     private LoginLogMapper loginLogMapper;
     @Resource
     private AdminUserMapper adminUserMapper;
+    /**
+     * 延迟解析：仅在查询读取范围时使用，避免与 SecurityAuditService 审计写入链路形成启动期循环依赖。
+     */
     @Resource
-    private PermissionService permissionService;
+    private ObjectProvider<PermissionService> permissionServiceProvider;
 
     /**
      * 获取登录日志。
@@ -78,7 +82,7 @@ public class LoginLogServiceImpl implements LoginLogService {
             throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
         }
         String platformType = AdminPlatformTypeEnum.defaultType(operator.getUserType());
-        DeptDataPermissionRespDTO permission = permissionService.getDeptDataPermission(loginUserId);
+        DeptDataPermissionRespDTO permission = permissionServiceProvider.getObject().getDeptDataPermission(loginUserId);
         boolean includeUnattributed = AdminPlatformTypeEnum.SUPER_ADMIN.getType().equals(platformType)
                 && permission != null && Boolean.TRUE.equals(permission.getAll());
         return new OperatorLogScope(platformType, includeUnattributed);
