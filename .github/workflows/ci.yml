@@ -160,34 +160,42 @@ jobs:
       SMOKE_BASE_URL: http://127.0.0.1:5175
       SMOKE_API_URL: http://127.0.0.1:48080
       SMOKE_REPORT_FILE: smoke-trace.json
+      SMOKE_DIAGNOSTICS_FILE: smoke-diagnostics.txt
     steps:
       - uses: actions/checkout@v7
+        id: checkout
         with:
           ref: ${{ env.EXPECTED_SHA }}
           persist-credentials: false
       - uses: actions/setup-java@v6
+        id: setup_java
         with:
           distribution: temurin
           java-version: "17"
           cache: maven
           cache-dependency-path: 后端代码/basic-framework-boot/**/pom.xml
       - uses: pnpm/action-setup@v6
+        id: setup_pnpm
         with:
           version: 10.28.2
       - uses: actions/setup-node@v7
+        id: setup_node
         with:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: 前端代码/basic-framework-admin/pnpm-lock.yaml
       - name: Install frontend dependencies
+        id: frontend_deps
         working-directory: 前端代码/basic-framework-admin
         run: pnpm install --frozen-lockfile
       - name: Install smoke Python tooling
+        id: smoke_tooling
         run: |
           python3 -m venv "$RUNNER_TEMP/smoke-venv"
           "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install --disable-pip-version-check -q playwright==1.59.0 bcrypt==5.0.0
           "$RUNNER_TEMP/smoke-venv/bin/python" -m playwright install --with-deps chromium
       - name: Run smoke test
+        id: smoke
         run: |
           set -euo pipefail
           umask 077
@@ -195,62 +203,292 @@ jobs:
           py="$RUNNER_TEMP/smoke-venv/bin/python"
           compose=(docker compose -f docker-compose.dev.yml --env-file .env.dev)
           pids=()
+          # Raw logs stay private in RUNNER_TEMP; only fixed tokens and numbers reach the diagnostics file.
+          seed_log="$RUNNER_TEMP/smoke-seed.log"
+          backend_log="$RUNNER_TEMP/smoke-backend.log"
+          vite_log="$RUNNER_TEMP/smoke-vite.log"
+          stage_file="$RUNNER_TEMP/smoke-stage"
+          diag_file="$RUNNER_TEMP/$SMOKE_DIAGNOSTICS_FILE"
+          stage=prepare
+          failure_kind=none
+          child_exit_status=none
+          head_verified=false
+          verified_sha=none
+          seed_generator_status=none
+          seed_import_status=none
+          cleanup_status=not_run
+          rm -f "$diag_file" "$stage_file"
+
+          enter_stage() {
+            local msg
+            case "$1" in
+              prepare) msg="verify head and prepare synthetic credentials" ;;
+              backend_build) msg="build backend package" ;;
+              environment) msg="prepare isolated environment" ;;
+              middleware) msg="start MySQL and Redis" ;;
+              seed) msg="import synthetic fixture" ;;
+              backend_start) msg="start backend" ;;
+              backend_readiness) msg="wait for backend readiness" ;;
+              frontend_start) msg="start frontend" ;;
+              frontend_readiness) msg="wait for frontend readiness" ;;
+              browser) msg="run browser checks" ;;
+              cleanup) msg="stop children and remove isolated services" ;;
+              *) msg="unknown stage" ;;
+            esac
+            stage=$1
+            printf '%s\n' "$stage" >"$stage_file"
+            echo "==> smoke stage $stage: $msg"
+          }
+
+          # Map a Java exception class name to an allowlisted category token.
+          class_token() {
+            local c=${1//\$/.}
+            case "$c" in
+              java.net.BindException|*.PortInUseException) echo port_in_use ;;
+              *.WebServerException) echo web_server ;;
+              *.context.properties.bind.BindException|*.BindValidationException|*.ConverterNotFoundException) echo config_binding ;;
+              *.CommunicationsException|*.CJCommunicationsException|*.SQLNonTransientConnectionException) echo db_connect ;;
+              *.SQLInvalidAuthorizationSpecException) echo db_auth ;;
+              *.SQLSyntaxErrorException|*.BadSqlGrammarException) echo db_schema ;;
+              *.CannotGetJdbcConnectionException|*.PoolInitializationException) echo db_pool ;;
+              *.FlywayException|*.FlywayValidateException|*.LiquibaseException) echo db_migration ;;
+              *.SQLException|*.DataAccessResourceFailureException) echo db_other ;;
+              *.RedisConnectionException|*.RedisConnectionFailureException) echo redis_connect ;;
+              *.RedisCommandExecutionException) echo redis_command ;;
+              *.RedisException|*.RedisSystemException) echo redis_other ;;
+              *.ConnectException|*.AnnotatedConnectException|*.ConnectTimeoutException|*.NoRouteToHostException) echo network_connect ;;
+              *.UnknownHostException) echo network_dns ;;
+              *.SocketTimeoutException|*.TimeoutException) echo timeout ;;
+              *.SSLException|*.SSLHandshakeException) echo tls ;;
+              *.NoSuchBeanDefinitionException|*.NoUniqueBeanDefinitionException) echo bean_definition ;;
+              *.BeanCurrentlyInCreationException) echo bean_cycle ;;
+              *.UnsatisfiedDependencyException|*.BeanCreationException|*.BeanInstantiationException|*.BeanDefinitionStoreException) echo bean_creation ;;
+              *.ApplicationContextException) echo app_context ;;
+              *.MybatisPlusException|*.MyBatisSystemException|*.PersistenceException|*.BuilderException) echo mybatis ;;
+              *.UnsupportedClassVersionError) echo java_version ;;
+              *.ClassNotFoundException|*.NoClassDefFoundError|*.NoSuchMethodError|*.NoSuchFieldError|*.AbstractMethodError|*.LinkageError) echo classpath ;;
+              *.ExceptionInInitializerError) echo static_init ;;
+              *.OutOfMemoryError) echo out_of_memory ;;
+              *.StackOverflowError) echo stack_overflow ;;
+              *.FileNotFoundException|*.NoSuchFileException|*.AccessDeniedException) echo file_access ;;
+              *.IllegalStateException) echo illegal_state ;;
+              *.IllegalArgumentException) echo illegal_argument ;;
+              *.NullPointerException) echo null_pointer ;;
+              *) echo unclassified ;;
+            esac
+          }
+
+          mark() { LC_ALL=C grep -aqE -e "$3" -- "$2" && echo "$1"; return 0; }
+          join_tokens() { LC_ALL=C sort -u | head -n 20 | paste -sd, -; }
+
+          seed_markers() {
+            mark mysql_access_denied "$1" 'ERROR 1045'
+            mark mysql_unknown_database "$1" 'ERROR 1049'
+            mark mysql_unknown_column "$1" 'ERROR 1054'
+            mark mysql_duplicate_key "$1" 'ERROR 1062'
+            mark mysql_syntax "$1" 'ERROR 1064'
+            mark mysql_table_missing "$1" 'ERROR 1146'
+            mark mysql_connect "$1" 'ERROR 200[23]'
+            mark mysql_error "$1" 'ERROR [0-9]+'
+            mark compose_service_unavailable "$1" 'is not running|no such service|No such container'
+          }
+
+          backend_markers() {
+            mark spring_started "$1" 'Started [A-Za-z0-9_$]+ in [0-9.]+ seconds'
+            mark web_server_started "$1" '(Tomcat|Netty|Undertow|Jetty) started on port'
+            mark spring_failure_analysis "$1" 'APPLICATION FAILED TO START'
+            mark spring_run_failed "$1" 'Application run failed'
+            mark web_server_start_failed "$1" 'Web server failed to start'
+            mark port_in_use "$1" 'Port [0-9]+ was already in use|Address already in use'
+            mark config_placeholder "$1" 'Could not resolve placeholder'
+            mark datasource_config "$1" 'Failed to configure a DataSource|Failed to determine a suitable driver class'
+            mark db_auth "$1" 'Access denied for user'
+            mark db_public_key_retrieval "$1" 'Public Key Retrieval is not allowed'
+            mark db_connect "$1" 'Communications link failure'
+            mark db_unknown_database "$1" 'Unknown database'
+            mark db_table_missing "$1" "Table '[^']+' doesn't exist"
+            mark db_unknown_column "$1" 'Unknown column'
+            mark redis_auth "$1" 'NOAUTH|WRONGPASS'
+            mark redis_connect "$1" 'Unable to connect to Redis'
+            mark connection_refused "$1" 'Connection refused'
+            mark jar_missing "$1" 'Unable to access jarfile'
+            mark jar_manifest "$1" 'no main manifest attribute'
+            mark main_class_missing "$1" 'Could not find or load main class'
+            mark java_version "$1" 'UnsupportedClassVersionError'
+            mark out_of_memory "$1" 'OutOfMemoryError'
+          }
+
+          frontend_markers() {
+            mark vite_ready "$1" 'ready in'
+            mark port_in_use "$1" 'EADDRINUSE|Port [0-9]+ is (already )?in use'
+            mark module_missing "$1" 'Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND'
+            mark vite_config_error "$1" 'failed to load config'
+            mark vite_start_error "$1" 'error when starting dev server'
+            mark pnpm_error "$1" 'ERR_PNPM_[A-Z_]+'
+          }
+
+          log_section() {
+            local name=$1 f=$2 fn=$3 lines marks
+            if [[ ! -s "$f" ]]; then
+              echo "${name}_log=absent"
+              return 0
+            fi
+            lines=$(wc -l <"$f")
+            lines=${lines//[!0-9]/}
+            marks=$("$fn" "$f" | join_tokens)
+            echo "${name}_log=present"
+            echo "${name}_log_lines=${lines:-0}"
+            echo "${name}_markers=${marks:-none}"
+          }
+
+          # Spring Boot root cause: the deepest (last) "Caused by:" class, else the first exception class seen.
+          exc_re='([a-z_][a-z0-9_]*\.)+[A-Z][A-Za-z0-9_$]*(Exception|Error)'
+          backend_exceptions() {
+            local root cats
+            root=$(LC_ALL=C grep -aoE "Caused by: $exc_re" "$backend_log" | tail -n 1)
+            root=${root#Caused by: }
+            [[ -n "$root" ]] || root=$(LC_ALL=C grep -aoE "$exc_re" "$backend_log" | head -n 1)
+            if [[ -n "$root" ]]; then root=$(class_token "$root"); else root=none; fi
+            cats=$(LC_ALL=C grep -aoE "$exc_re" "$backend_log" | head -n 500 \
+              | while read -r cls; do class_token "$cls"; done | join_tokens)
+            echo "backend_root_cause=$root"
+            echo "backend_exception_categories=${cats:-none}"
+          }
+
+          write_diagnostics() {
+            {
+              echo "format=smoke-diagnostics-v1"
+              echo "failed_stage=$failed_stage"
+              echo "stage_reached=$last_stage"
+              echo "exit_status=$primary_rc"
+              echo "final_exit_status=$rc"
+              echo "failure_kind=$failure_kind"
+              echo "child_exit_status=$child_exit_status"
+              echo "head_verified=$head_verified"
+              echo "head_sha=$verified_sha"
+              echo "seed_generator_status=$seed_generator_status"
+              echo "seed_import_status=$seed_import_status"
+              echo "cleanup=$cleanup_status"
+              log_section seed "$seed_log" seed_markers
+              log_section backend "$backend_log" backend_markers
+              if [[ -s "$backend_log" ]]; then backend_exceptions; fi
+              log_section frontend "$vite_log" frontend_markers
+            } >"$diag_file"
+          }
+
           finish() {
-            rc=$?
+            primary_rc=$?
+            rc=$primary_rc
             trap - EXIT
+            set +e
+            last_stage=$stage
+            failed_stage=none
+            if (( rc != 0 )); then
+              failed_stage=$stage
+              [[ "$failure_kind" != none ]] || failure_kind=command_failed
+              echo "::error::smoke failed in stage $failed_stage with status $rc ($failure_kind)"
+            fi
+            enter_stage cleanup
             for pid in "${pids[@]}"; do
               kill "$pid" 2>/dev/null || true
               wait "$pid" 2>/dev/null || true
             done
+            cleanup_status=skipped
             if [[ -f .env.dev ]]; then
-              if ! "${compose[@]}" down -v --remove-orphans; then
+              if "${compose[@]}" down -v --remove-orphans; then
+                cleanup_status=ok
+              else
                 echo "::error::isolated smoke services could not be removed"
+                cleanup_status=failed
+                if (( rc == 0 )); then
+                  failed_stage=cleanup
+                  failure_kind=cleanup_failed
+                fi
                 rc=1
               fi
             fi
+            write_diagnostics || echo "::warning::smoke diagnostics could not be written"
+            echo "==> smoke finished with status $rc"
             exit "$rc"
           }
           trap finish EXIT
 
           wait_http() {
-            local url=$1 pid=$2
-            for _ in $(seq 1 60); do
-              kill -0 "$pid" 2>/dev/null || return 1
+            local url=$1 pid=$2 code=0 attempt
+            for attempt in $(seq 1 61); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid" || code=$?
+                child_exit_status=$code
+                failure_kind=child_exit
+                echo "::error::smoke stage $stage: child process exited with status $code before readiness"
+                return 1
+              fi
+              (( attempt <= 60 )) || break
               curl --fail --silent -o /dev/null --max-time 2 "$url" && return 0
               sleep 2
             done
-            echo "::error::readiness timeout for $url"
+            failure_kind=readiness_timeout
+            echo "::error::smoke stage $stage: readiness timeout (child still running)"
             return 1
           }
 
+          enter_stage prepare
           [[ "$(git rev-parse HEAD)" == "$(git rev-parse --verify "$EXPECTED_SHA^{commit}")" ]]
+          verified_sha=$(git rev-parse HEAD)
+          [[ "$verified_sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]
+          head_verified=true
           SMOKE_PASSWORD=$("$py" -I -c 'import secrets; print("Aa8#" + secrets.token_hex(12))')
           SMOKE_NEW_PASSWORD=$("$py" -I -c 'import secrets; print("Bb7#" + secrets.token_hex(12))')
           echo "::add-mask::$SMOKE_PASSWORD"
           echo "::add-mask::$SMOKE_NEW_PASSWORD"
           export SMOKE_PASSWORD SMOKE_NEW_PASSWORD
 
+          enter_stage backend_build
           mvn -B -ntp -f "$BACKEND_DIR/pom.xml" -DskipTests package
+          enter_stage environment
           python3 -B scripts/runtime/init_local_dev.py --apply
+          enter_stage middleware
           sh scripts/runtime/start_dev_stack.sh
-          if ! "$py" scripts/runtime/smoke-seed.py | "${compose[@]}" exec -T mysql sh -c \
-              'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"' \
-              >"$RUNNER_TEMP/smoke-seed.log" 2>&1; then
+          enter_stage seed
+          set +e
+          "$py" scripts/runtime/smoke-seed.py | "${compose[@]}" exec -T mysql sh -c \
+            'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"' \
+            >"$seed_log" 2>&1
+          seed_codes=("${PIPESTATUS[@]}")
+          set -e
+          seed_generator_status=${seed_codes[0]}
+          seed_import_status=${seed_codes[1]}
+          if [[ "$seed_generator_status" != 0 || "$seed_import_status" != 0 ]]; then
             echo "::error::synthetic fixture import failed"
             exit 1
           fi
 
+          enter_stage backend_start
           (cd "$BACKEND_DIR" && exec java -jar basic-framework-server/target/basic-framework-server.jar \
-            --server.address=127.0.0.1 --basic-framework.captcha.enable=false) >"$RUNNER_TEMP/smoke-backend.log" 2>&1 &
-          pids+=("$!")
-          wait_http "$SMOKE_API_URL/admin-api/system/auth/sm2-public-key" "$!"
-          (cd "$FRONTEND_DIR" && exec pnpm exec vite --host 127.0.0.1 --port 5175 --strictPort) >"$RUNNER_TEMP/smoke-vite.log" 2>&1 &
-          pids+=("$!")
-          wait_http "$SMOKE_BASE_URL/login" "$!"
+            --server.address=127.0.0.1 --basic-framework.captcha.enable=false) >"$backend_log" 2>&1 &
+          backend_pid=$!
+          pids+=("$backend_pid")
+          enter_stage backend_readiness
+          wait_http "$SMOKE_API_URL/admin-api/system/auth/sm2-public-key" "$backend_pid"
+          enter_stage frontend_start
+          (cd "$FRONTEND_DIR" && exec pnpm exec vite --host 127.0.0.1 --port 5175 --strictPort) >"$vite_log" 2>&1 &
+          frontend_pid=$!
+          pids+=("$frontend_pid")
+          enter_stage frontend_readiness
+          wait_http "$SMOKE_BASE_URL/login" "$frontend_pid"
+          enter_stage browser
           "$py" scripts/runtime/smoke-browser.py
 
       - name: Smoke summary
         if: always()
+        env:
+          OUTCOME_CHECKOUT: ${{ steps.checkout.outcome }}
+          OUTCOME_SETUP_JAVA: ${{ steps.setup_java.outcome }}
+          OUTCOME_SETUP_PNPM: ${{ steps.setup_pnpm.outcome }}
+          OUTCOME_SETUP_NODE: ${{ steps.setup_node.outcome }}
+          OUTCOME_FRONTEND_DEPS: ${{ steps.frontend_deps.outcome }}
+          OUTCOME_SMOKE_TOOLING: ${{ steps.smoke_tooling.outcome }}
+          OUTCOME_SMOKE: ${{ steps.smoke.outcome }}
         run: |
           SMOKE_SUMMARY="$RUNNER_TEMP/$SMOKE_REPORT_FILE"
           if [[ -s "$SMOKE_SUMMARY" ]]; then
@@ -261,11 +499,68 @@ jobs:
             printf 'Browser checks did not start for %s. See the failing setup step.\n' "$EXPECTED_SHA" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+          # Fallback diagnostics when the smoke shell never wrote its own (earlier step failed, or it was interrupted).
+          diag="$RUNNER_TEMP/$SMOKE_DIAGNOSTICS_FILE"
+          if [[ ! -s "$diag" ]]; then
+            failed_stage=none
+            failure_kind=none
+            for item in "checkout=$OUTCOME_CHECKOUT" "setup_java=$OUTCOME_SETUP_JAVA" \
+                "setup_pnpm=$OUTCOME_SETUP_PNPM" "setup_node=$OUTCOME_SETUP_NODE" \
+                "frontend_dependencies=$OUTCOME_FRONTEND_DEPS" "smoke_tooling=$OUTCOME_SMOKE_TOOLING"; do
+              case "${item#*=}" in
+                failure|cancelled)
+                  failed_stage=${item%%=*}
+                  failure_kind=setup_step_${item#*=}
+                  break
+                  ;;
+              esac
+            done
+            if [[ "$failed_stage" == none ]]; then
+              case "$OUTCOME_SMOKE" in
+                failure|cancelled)
+                  recorded=$(head -n 1 "$RUNNER_TEMP/smoke-stage" 2>/dev/null || true)
+                  case "$recorded" in
+                    prepare|backend_build|environment|middleware|seed|backend_start|backend_readiness|frontend_start|frontend_readiness|browser|cleanup)
+                      failed_stage=$recorded ;;
+                    *) failed_stage=smoke_unknown ;;
+                  esac
+                  failure_kind=smoke_step_interrupted
+                  ;;
+              esac
+            fi
+            head_verified=false
+            head_sha=none
+            if [[ "$OUTCOME_CHECKOUT" == success ]]; then
+              head=$(git rev-parse HEAD 2>/dev/null || true)
+              expected=$(git rev-parse --verify "$EXPECTED_SHA^{commit}" 2>/dev/null || true)
+              if [[ -n "$head" && "$head" == "$expected" && "$head" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+                head_verified=true
+                head_sha=$head
+              fi
+            fi
+            {
+              echo "format=smoke-diagnostics-v1"
+              echo "failed_stage=$failed_stage"
+              echo "exit_status=unavailable"
+              echo "failure_kind=$failure_kind"
+              echo "head_verified=$head_verified"
+              echo "head_sha=$head_sha"
+            } > "$diag"
+          fi
+          # Defence in depth: keep only bounded key=token lines.
+          LC_ALL=C grep -aE '^[a-z_]+=[A-Za-z0-9_,.-]{1,200}$' "$diag" | head -n 40 > "$diag.safe" || true
+          mv "$diag.safe" "$diag"
+          printf '\n### Smoke diagnostics\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+          cat "$diag" >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload sanitized smoke trace
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: smoke-trace
-          path: ${{ runner.temp }}/${{ env.SMOKE_REPORT_FILE }}
+          path: |
+            ${{ runner.temp }}/${{ env.SMOKE_REPORT_FILE }}
+            ${{ runner.temp }}/${{ env.SMOKE_DIAGNOSTICS_FILE }}
           if-no-files-found: ignore
           retention-days: 7
