@@ -19,7 +19,7 @@
     </description>
 
     <properties>
-        <quality.coverage.minimum>0.25</quality.coverage.minimum>
+        <quality.coverage.minimum>0.60</quality.coverage.minimum>
     </properties>
 
     <dependencies>

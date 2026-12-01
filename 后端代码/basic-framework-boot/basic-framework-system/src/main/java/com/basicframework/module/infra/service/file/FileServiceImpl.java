@@ -11,6 +11,7 @@ import com.basicframework.framework.common.biz.system.permission.dto.DeptDataPer
 import com.basicframework.framework.common.exception.ServiceException;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.infra.controller.admin.file.vo.file.FileCreateReqVO;
 import com.basicframework.module.infra.controller.admin.file.vo.file.FilePageReqVO;
@@ -37,14 +38,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
-import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 import static cn.hutool.core.date.DatePattern.PURE_DATE_PATTERN;
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
@@ -62,12 +59,6 @@ public class FileServiceImpl implements FileService {
 
     /** 本地文件系统常见的单个文件名 UTF-8 字节上限。 */
     private static final int MAX_OBJECT_NAME_BYTES = 255;
-    /** 预签名直传凭证有效期，与 S3 预签名上传有效期一致。 */
-    private static final Duration PRESIGN_TICKET_TTL = Duration.ofMinutes(15);
-    /** 无 Redis 环境下的本地预签名凭证缓存上限。 */
-    private static final int MAX_LOCAL_PRESIGN_TICKETS = 10_000;
-    /** Redis 预签名一次性凭证键前缀。 */
-    private static final String PRESIGN_TICKET_KEY_PREFIX = "infra:file:presign:ticket:";
 
     /** 统一对象存储服务。 */
     @Resource
@@ -85,28 +76,8 @@ public class FileServiceImpl implements FileService {
     @Autowired(required = false)
     private PermissionCommonApi permissionCommonApi;
 
-    /** 无 Redis 时的有界本地一次性直传凭证表，键为对象路径。 */
-    private final ConcurrentHashMap<String, PresignTicket> localPresignTickets = new ConcurrentHashMap<>();
-
-    /**
-     * 预签名直传一次性凭证载荷。
-     *
-     * @param userId         申请人编号（未登录或无上下文时为 {@code null}）
-     * @param contentType    预签名绑定的预期 MIME 类型
-     * @param expireAtMillis 本地缓存过期时间戳（毫秒）
-     */
-    private record PresignTicket(Long userId, String contentType, long expireAtMillis) {
-
-        /**
-         * 判断当前凭证是否已过期。
-         *
-         * @param nowMillis 当前毫秒时间戳
-         * @return 过期返回 true
-         */
-        boolean isExpired(long nowMillis) {
-            return nowMillis >= expireAtMillis;
-        }
-    }
+    /** 预签名直传一次性凭证存储器。 */
+    private final FilePresignTicketStore presignTicketStore = new FilePresignTicketStore();
 
     /**
      * 分页查询文件元数据（按操作者所属平台及部门数据权限过滤）。
@@ -284,7 +255,7 @@ public class FileServiceImpl implements FileService {
         String expectedContentType = FileTypeUtils.getMineType(normalizedName);
         String uploadUrl = fileStorageService.presignPutUrl(path, expectedContentType);
         String visitUrl = isPrivateObject(path) ? "" : fileStorageService.presignGetUrl(path, null);
-        issuePresignTicket(path, expectedContentType);
+        presignTicketStore.issue(stringRedisTemplate, path, expectedContentType);
         FilePresignedUrlRespVO response = new FilePresignedUrlRespVO();
         response.setPath(path);
         response.setUploadUrl(uploadUrl);
@@ -333,7 +304,8 @@ public class FileServiceImpl implements FileService {
         if (!FilePathUtils.isMimeTypeValid(createReqVO.getType())) {
             throw exception(ErrorCodeConstants.FILE_METADATA_INVALID);
         }
-        PresignTicket ticket = consumePresignTicket(createReqVO.getPath());
+        FilePresignTicketStore.PresignTicket ticket =
+                presignTicketStore.consume(stringRedisTemplate, createReqVO.getPath());
         if (fileMapper.selectByPath(createReqVO.getPath()) != null) {
             throw exception(ErrorCodeConstants.FILE_PATH_EXISTS);
         }
@@ -390,96 +362,6 @@ public class FileServiceImpl implements FileService {
         } catch (Exception ex) {
             throw new IllegalStateException("校验预签名上传对象内容失败", ex);
         }
-    }
-
-    /**
-     * 为预签名上传路径签发 15 分钟有效的一次性登记凭证，并绑定申请用户与预期 MIME 类型。
-     *
-     * @param path                对象存储相对路径
-     * @param expectedContentType 预签名绑定的预期 MIME 类型
-     */
-    private void issuePresignTicket(String path, String expectedContentType) {
-        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
-        String safeContentType = StrUtil.emptyToDefault(expectedContentType, "");
-        if (stringRedisTemplate != null) {
-            String payload = (operatorId != null ? operatorId : "") + "|" + safeContentType;
-            stringRedisTemplate.opsForValue().set(buildPresignTicketKey(path), payload, PRESIGN_TICKET_TTL);
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (localPresignTickets.size() >= MAX_LOCAL_PRESIGN_TICKETS) {
-            localPresignTickets.entrySet().removeIf(entry -> entry.getValue().isExpired(now));
-            if (localPresignTickets.size() >= MAX_LOCAL_PRESIGN_TICKETS) {
-                localPresignTickets.entrySet().stream()
-                        .min(Comparator.comparingLong(entry -> entry.getValue().expireAtMillis()))
-                        .map(Map.Entry::getKey)
-                        .ifPresent(localPresignTickets::remove);
-            }
-        }
-        localPresignTickets.put(path, new PresignTicket(
-                operatorId, safeContentType, now + PRESIGN_TICKET_TTL.toMillis()));
-    }
-
-    /**
-     * 原子消费预签名直传凭证并校验持有人归属，防止伪造路径、过期复用或并发重复登记。
-     *
-     * @param path 对象存储相对路径
-     * @return 已通过校验并消费的一次性凭证
-     */
-    private PresignTicket consumePresignTicket(String path) {
-        PresignTicket ticket;
-        if (stringRedisTemplate != null) {
-            String raw = stringRedisTemplate.opsForValue().getAndDelete(buildPresignTicketKey(path));
-            ticket = parseRedisTicket(raw);
-        } else {
-            PresignTicket localTicket = localPresignTickets.remove(path);
-            ticket = (localTicket != null && !localTicket.isExpired(System.currentTimeMillis()))
-                    ? localTicket : null;
-        }
-        if (ticket == null) {
-            throw exception(ErrorCodeConstants.FILE_PRESIGN_TICKET_INVALID);
-        }
-        if (ticket.userId() != null && !Objects.equals(ticket.userId(), SecurityFrameworkUtils.getLoginUserId())) {
-            throw exception(ErrorCodeConstants.FILE_PRESIGN_TICKET_INVALID);
-        }
-        return ticket;
-    }
-
-    /**
-     * 解析 Redis 中保存的预签名凭证字符串；格式非法时返回 {@code null} 按无效凭证拒绝。
-     *
-     * @param raw Redis 中的原始文本
-     * @return 解析后的凭证；为空或格式错误返回 {@code null}
-     */
-    private PresignTicket parseRedisTicket(String raw) {
-        if (StrUtil.isBlank(raw)) {
-            return null;
-        }
-        int sep = raw.indexOf('|');
-        if (sep < 0) {
-            return null;
-        }
-        String userPart = raw.substring(0, sep);
-        String contentType = raw.substring(sep + 1);
-        Long userId = null;
-        if (!userPart.isEmpty()) {
-            try {
-                userId = Long.parseLong(userPart);
-            } catch (NumberFormatException ex) {
-                return null;
-            }
-        }
-        return new PresignTicket(userId, contentType, 0L);
-    }
-
-    /**
-     * 生成绑定对象路径哈希的 Redis 预签名凭证键名。
-     *
-     * @param path 对象相对路径
-     * @return Redis 键名
-     */
-    private static String buildPresignTicketKey(String path) {
-        return PRESIGN_TICKET_KEY_PREFIX + DigestUtil.sha256Hex(path);
     }
 
     /**
@@ -543,6 +425,9 @@ public class FileServiceImpl implements FileService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = "文件管理", subType = "删除文件", bizId = "#id",
+            action = "删除了编号为【#{#id}】的文件", recordFailure = true,
+            failAction = "删除编号为【#{#id}】的文件失败")
     public void deleteFile(Long id) throws Exception {
         FileDO file = validateFileExists(id);
         assertCanManageFile(file);
@@ -557,6 +442,9 @@ public class FileServiceImpl implements FileService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = "文件管理", subType = "批量删除文件",
+            action = "批量删除了文件", recordFailure = true,
+            failAction = "批量删除文件失败", batchIds = "#ids")
     @SneakyThrows
     public void deleteFileList(List<Long> ids) {
         if (CollUtil.isEmpty(ids)) {

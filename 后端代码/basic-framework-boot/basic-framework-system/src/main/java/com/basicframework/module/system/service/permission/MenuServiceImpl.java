@@ -5,6 +5,7 @@ import cn.hutool.core.util.ObjUtil;
 import cn.hutool.core.util.StrUtil;
 import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.controller.admin.permission.vo.menu.MenuListReqVO;
 import com.basicframework.module.system.controller.admin.permission.vo.menu.MenuSaveVO;
@@ -30,9 +31,9 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.*;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
-import static com.basicframework.framework.common.util.collection.CollectionUtils.convertList;
-import static com.basicframework.framework.common.util.collection.CollectionUtils.convertMap;
+import static com.basicframework.framework.common.util.collection.CollectionUtils.*;
 import static com.basicframework.module.system.dal.dataobject.permission.MenuDO.ID_ROOT;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * 菜单 Service 实现，负责菜单树维护、层级约束校验和权限缓存失效。
@@ -61,6 +62,8 @@ public class MenuServiceImpl implements MenuService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_MENU_TYPE, subType = SYSTEM_MENU_CREATE_SUB_TYPE, bizId = "#result",
+            action = SYSTEM_MENU_CREATE_SUCCESS, recordFailure = true, failAction = SYSTEM_MENU_CREATE_FAIL)
     @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST, key = "#createReqVO.permission.trim()",
             condition = "#createReqVO.permission != null && !#createReqVO.permission.trim().isEmpty()")
     public Long createMenu(MenuSaveVO createReqVO) {
@@ -112,6 +115,8 @@ public class MenuServiceImpl implements MenuService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_MENU_TYPE, subType = SYSTEM_MENU_UPDATE_SUB_TYPE, bizId = "#updateReqVO.id",
+            action = SYSTEM_MENU_UPDATE_SUCCESS, recordFailure = true, failAction = SYSTEM_MENU_UPDATE_FAIL)
     @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为 permission 如果变更，涉及到新老两个 permission。直接清理，简单有效
     public void updateMenu(MenuSaveVO updateReqVO) {
@@ -235,6 +240,8 @@ public class MenuServiceImpl implements MenuService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_MENU_TYPE, subType = SYSTEM_MENU_DELETE_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_MENU_DELETE_SUCCESS, recordFailure = true, failAction = SYSTEM_MENU_DELETE_FAIL)
     @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为此时不知道 id 对应的 permission 是多少。直接清理，简单有效
     public void deleteMenu(Long id) {
@@ -303,7 +310,7 @@ public class MenuServiceImpl implements MenuService {
         RoleService roleService = roleServiceProvider != null ? roleServiceProvider.getIfAvailable() : null;
         if (roleService != null) {
             String targetMenuType = AdminPlatformTypeEnum.defaultType(menu.getMenuType());
-            Set<Long> effectiveRoleIds = com.basicframework.framework.common.util.collection.CollectionUtils.convertSet(
+            Set<Long> effectiveRoleIds = convertSet(
                     roleService.getRoleListFromCache(roleIds).stream()
                             .filter(role -> CommonStatusEnum.ENABLE.getStatus().equals(role.getStatus()))
                             .filter(role -> AdminPlatformTypeEnum.isSame(role.getRoleType(), targetMenuType))
@@ -327,6 +334,9 @@ public class MenuServiceImpl implements MenuService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_MENU_TYPE, subType = SYSTEM_MENU_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_MENU_DELETE_LIST_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_MENU_DELETE_LIST_FAIL, batchIds = "#ids")
     @CacheEvict(value = RedisKeyConstants.PERMISSION_MENU_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为 Spring Cache 不支持按照 ids 批量删除
     public void deleteMenuList(List<Long> ids) {

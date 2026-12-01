@@ -5,6 +5,7 @@ import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.collection.CollectionUtils;
 import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.module.system.controller.admin.dict.vo.data.DictDataPageReqVO;
 import com.basicframework.module.system.controller.admin.dict.vo.data.DictDataSaveReqVO;
 import com.basicframework.module.system.dal.dataobject.dict.DictDataDO;
@@ -26,6 +27,7 @@ import java.util.Set;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.*;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * 字典数据服务实现类。
@@ -95,6 +97,8 @@ public class DictDataServiceImpl implements DictDataService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_DATA_TYPE, subType = SYSTEM_DICT_DATA_CREATE_SUB_TYPE, bizId = "#result",
+            action = SYSTEM_DICT_DATA_CREATE_SUCCESS)
     public Long createDictData(DictDataSaveReqVO createReqVO) {
         String normalizedDictType = cn.hutool.core.util.StrUtil.trim(createReqVO.getDictType());
         String normalizedLabel = cn.hutool.core.util.StrUtil.trim(createReqVO.getLabel());
@@ -119,6 +123,8 @@ public class DictDataServiceImpl implements DictDataService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_DATA_TYPE, subType = SYSTEM_DICT_DATA_UPDATE_SUB_TYPE, bizId = "#updateReqVO.id",
+            action = SYSTEM_DICT_DATA_UPDATE_SUCCESS)
     public void updateDictData(DictDataSaveReqVO updateReqVO) {
         if (updateReqVO.getId() == null) {
             throw exception(DICT_DATA_NOT_EXISTS);
@@ -145,6 +151,8 @@ public class DictDataServiceImpl implements DictDataService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_DATA_TYPE, subType = SYSTEM_DICT_DATA_DELETE_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_DICT_DATA_DELETE_SUCCESS)
     public void deleteDictData(Long id) {
         if (id == null) {
             throw exception(DICT_DATA_NOT_EXISTS);
@@ -161,6 +169,8 @@ public class DictDataServiceImpl implements DictDataService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_DATA_TYPE, subType = SYSTEM_DICT_DATA_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_DICT_DATA_DELETE_LIST_SUCCESS, batchIds = "#ids")
     public void deleteDictDataList(List<Long> ids) {
         if (CollUtil.isEmpty(ids)) {
             return;

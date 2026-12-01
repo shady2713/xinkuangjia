@@ -239,6 +239,7 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      */
     @Override
     public OAuth2ClientDO getOAuth2Client(Long id) {
+        validateSuperAdminPlatformOperator();
         return oauth2ClientMapper.selectById(id);
     }
 
@@ -298,6 +299,7 @@ public class OAuth2ClientServiceImpl implements OAuth2ClientService {
      */
     @Override
     public PageResult<OAuth2ClientDO> getOAuth2ClientPage(OAuth2ClientPageReqVO pageReqVO) {
+        validateSuperAdminPlatformOperator();
         return oauth2ClientMapper.selectPage(pageReqVO);
     }
 

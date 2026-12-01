@@ -8,6 +8,7 @@ import com.basicframework.framework.common.util.object.BeanUtils;
 import com.basicframework.framework.datapermission.core.annotation.DataPermission;
 import com.basicframework.framework.datapermission.core.util.DataPermissionUtils;
 import com.basicframework.framework.mybatis.core.query.LambdaQueryWrapperX;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.controller.admin.dept.vo.dept.DeptListReqVO;
 import com.basicframework.module.system.controller.admin.dept.vo.dept.DeptSaveReqVO;
@@ -32,6 +33,7 @@ import java.util.*;
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.framework.common.util.collection.CollectionUtils.convertSet;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.*;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * 部门 Service 实现类
@@ -60,6 +62,8 @@ public class DeptServiceImpl implements DeptService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DEPT_TYPE, subType = SYSTEM_DEPT_CREATE_SUB_TYPE, bizId = "#result",
+            action = SYSTEM_DEPT_CREATE_SUCCESS, recordFailure = true, failAction = SYSTEM_DEPT_CREATE_FAIL)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public Long createDept(DeptSaveReqVO createReqVO) {
@@ -116,6 +120,8 @@ public class DeptServiceImpl implements DeptService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DEPT_TYPE, subType = SYSTEM_DEPT_UPDATE_SUB_TYPE, bizId = "#updateReqVO.id",
+            action = SYSTEM_DEPT_UPDATE_SUCCESS, recordFailure = true, failAction = SYSTEM_DEPT_UPDATE_FAIL)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void updateDept(DeptSaveReqVO updateReqVO) {
@@ -180,6 +186,8 @@ public class DeptServiceImpl implements DeptService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DEPT_TYPE, subType = SYSTEM_DEPT_DELETE_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_DEPT_DELETE_SUCCESS, recordFailure = true, failAction = SYSTEM_DEPT_DELETE_FAIL)
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void deleteDept(Long id) {
@@ -206,6 +214,9 @@ public class DeptServiceImpl implements DeptService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DEPT_TYPE, subType = SYSTEM_DEPT_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_DEPT_DELETE_LIST_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_DEPT_DELETE_LIST_FAIL, batchIds = "#ids")
     @CacheEvict(cacheNames = RedisKeyConstants.DEPT_CHILDREN_ID_LIST,
             allEntries = true) // allEntries 清空所有缓存，因为操作一个部门，涉及到多个缓存
     public void deleteDeptList(List<Long> ids) {

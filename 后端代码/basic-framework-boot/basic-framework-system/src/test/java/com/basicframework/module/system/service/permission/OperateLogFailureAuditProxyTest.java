@@ -361,6 +361,110 @@ class OperateLogFailureAuditProxyTest {
         assertNoLeak(dto, ex.getMessage());
     }
 
+    // ========== OAuth2TokenServiceImpl.removeAccessTokenById ==========
+
+    @Test
+    void removeAccessTokenByIdRejectionRecordsFailureAfterRollback() {
+        com.basicframework.module.system.dal.mysql.oauth2.OAuth2AccessTokenMapper tokenMapper =
+                mock(com.basicframework.module.system.dal.mysql.oauth2.OAuth2AccessTokenMapper.class);
+        com.basicframework.module.system.dal.dataobject.oauth2.OAuth2AccessTokenDO token =
+                new com.basicframework.module.system.dal.dataobject.oauth2.OAuth2AccessTokenDO();
+        token.setId(77L);
+        token.setUserId(99L);
+        token.setUserType(UserTypeEnum.ADMIN.getValue());
+        when(tokenMapper.selectById(77L)).thenReturn(token);
+        when(adminUserService.validateUserManageable(99L, BUSINESS))
+                .thenThrow(com.basicframework.framework.common.exception.util.ServiceExceptionUtil
+                        .exception(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED));
+
+        com.basicframework.module.system.service.oauth2.OAuth2TokenServiceImpl target =
+                new com.basicframework.module.system.service.oauth2.OAuth2TokenServiceImpl();
+        ReflectionTestUtils.setField(target, "oauth2AccessTokenMapper", tokenMapper);
+        ReflectionTestUtils.setField(target, "adminUserService", adminUserService);
+        com.basicframework.module.system.service.oauth2.OAuth2TokenService service = proxy(target);
+
+        ServiceException ex = catchServiceException(() -> service.removeAccessTokenById(77L, BUSINESS));
+
+        assertThat(ex.getCode()).isEqualTo(ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED.getCode());
+        OperateLogCreateReqDTO dto = singleEmissionAfterRollback();
+        assertCommonMetadata(dto, "在线令牌管理", "强退会话", 77L);
+        assertThat(dto.getAction()).isEqualTo("强退编号为【77】的在线会话失败");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"FAILURE\"}");
+        assertNoLeak(dto, ex.getMessage());
+    }
+
+    // ========== DeptServiceImpl.deleteDept ==========
+
+    @Test
+    void deleteDeptRejectionRecordsFailureAfterRollback() {
+        com.basicframework.module.system.dal.mysql.dept.DeptMapper deptMapper =
+                mock(com.basicframework.module.system.dal.mysql.dept.DeptMapper.class);
+        when(deptMapper.selectById(88L)).thenReturn(null);
+        com.basicframework.module.system.service.dept.DeptServiceImpl target =
+                new com.basicframework.module.system.service.dept.DeptServiceImpl();
+        ReflectionTestUtils.setField(target, "deptMapper", deptMapper);
+        DeptService service = proxy(target);
+
+        ServiceException ex = catchServiceException(() -> service.deleteDept(88L));
+
+        assertThat(ex.getCode()).isEqualTo(ErrorCodeConstants.DEPT_NOT_FOUND.getCode());
+        OperateLogCreateReqDTO dto = singleEmissionAfterRollback();
+        assertCommonMetadata(dto, "部门管理", "删除部门", 88L);
+        assertThat(dto.getAction()).isEqualTo("删除编号为【88】的部门失败");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"FAILURE\"}");
+        assertNoLeak(dto, ex.getMessage());
+    }
+
+    // ========== MenuServiceImpl.deleteMenu ==========
+
+    @Test
+    void deleteMenuRejectionRecordsFailureAfterRollback() {
+        com.basicframework.module.system.dal.mysql.permission.MenuMapper menuMapper =
+                mock(com.basicframework.module.system.dal.mysql.permission.MenuMapper.class);
+        when(menuMapper.selectCountByParentId(66L)).thenReturn(1L);
+        MenuServiceImpl target = new MenuServiceImpl();
+        ReflectionTestUtils.setField(target, "menuMapper", menuMapper);
+        MenuService service = proxy(target);
+
+        ServiceException ex = catchServiceException(() -> service.deleteMenu(66L));
+
+        assertThat(ex.getCode()).isEqualTo(ErrorCodeConstants.MENU_EXISTS_CHILDREN.getCode());
+        OperateLogCreateReqDTO dto = singleEmissionAfterRollback();
+        assertCommonMetadata(dto, "菜单管理", "删除菜单", 66L);
+        assertThat(dto.getAction()).isEqualTo("删除编号为【66】的菜单失败");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"FAILURE\"}");
+        assertNoLeak(dto, ex.getMessage());
+    }
+
+    // ========== FileServiceImpl.deleteFile ==========
+
+    @Test
+    void deleteFileSuccessAndFailureRecordOperateLog() throws Exception {
+        com.basicframework.module.infra.dal.mysql.file.FileMapper fileMapper =
+                mock(com.basicframework.module.infra.dal.mysql.file.FileMapper.class);
+        com.basicframework.module.infra.service.file.FileStorageService storageService =
+                mock(com.basicframework.module.infra.service.file.FileStorageService.class);
+        com.basicframework.module.infra.dal.dataobject.file.FileDO fileDO =
+                new com.basicframework.module.infra.dal.dataobject.file.FileDO();
+        fileDO.setId(55L);
+        fileDO.setPath("2026/demo.png");
+        fileDO.setCreator(String.valueOf(OPERATOR_ID));
+        when(fileMapper.selectById(55L)).thenReturn(fileDO);
+
+        com.basicframework.module.infra.service.file.FileServiceImpl target =
+                new com.basicframework.module.infra.service.file.FileServiceImpl();
+        ReflectionTestUtils.setField(target, "fileMapper", fileMapper);
+        ReflectionTestUtils.setField(target, "fileStorageService", storageService);
+        com.basicframework.module.infra.service.file.FileService service = proxy(target);
+
+        service.deleteFile(55L);
+
+        OperateLogCreateReqDTO dto = singleEmissionAfterCommit();
+        assertCommonMetadata(dto, "文件管理", "删除文件", 55L);
+        assertThat(dto.getAction()).isEqualTo("删除了编号为【55】的文件");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"SUCCESS\"}");
+    }
+
     // ========== 辅助方法 ==========
 
     private AdminUserServiceImpl adminUserServiceTarget() {

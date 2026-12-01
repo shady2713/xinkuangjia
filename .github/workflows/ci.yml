@@ -480,21 +480,25 @@ jobs:
 
           enter_stage captcha_acceptance
           captcha_it=com.basicframework.server.CaptchaLoginSmokeIT
+          concurrency_it=com.basicframework.server.ConcurrencyAndDataPermissionSmokeIT
           report="$BACKEND_DIR/basic-framework-server/target/surefire-reports/TEST-$captcha_it.xml"
-          rm -f "$report"
-          # Other reactor modules have no matching test. Require one fresh, passing server result.
+          concurrency_report="$BACKEND_DIR/basic-framework-server/target/surefire-reports/TEST-$concurrency_it.xml"
+          rm -f "$report" "$concurrency_report"
+          # Other reactor modules have no matching test. Require fresh, passing server results for both suites.
           # Keep authentication output out of CI logs and allow the independent browser suite to run.
-          if SMOKE_CAPTCHA_ACCEPTANCE=true timeout -k 15s 4m mvn -B -ntp -f "$BACKEND_DIR/pom.xml" -pl basic-framework-server -am \
-              -Dtest="$captcha_it" -Dsurefire.failIfNoSpecifiedTests=false test >/dev/null 2>&1 \
+          if SMOKE_CAPTCHA_ACCEPTANCE=true timeout -k 15s 5m mvn -B -ntp -f "$BACKEND_DIR/pom.xml" -pl basic-framework-server -am \
+              -Dtest="$captcha_it,$concurrency_it" -Dsurefire.failIfNoSpecifiedTests=false test >/dev/null 2>&1 \
               && python3 -c 'import sys, xml.etree.ElementTree as ET
-          suite = ET.parse(sys.argv[1]).getroot()
-          sys.exit([suite.get(k) for k in ("tests", "failures", "errors", "skipped")] != ["1", "0", "0", "0"])' \
-              "$report" 2>/dev/null; then
+          for path in sys.argv[1:]:
+              suite = ET.parse(path).getroot()
+              if [suite.get(k) for k in ("tests", "failures", "errors", "skipped")] != ["1", "0", "0", "0"]:
+                  sys.exit(1)' \
+              "$report" "$concurrency_report" 2>/dev/null; then
             captcha_acceptance=passed
           else
             captcha_acceptance=failed
           fi
-          echo "CAPTCHA acceptance $captcha_acceptance"
+          echo "CAPTCHA & MySQL concurrency acceptance $captcha_acceptance"
 
           enter_stage backend_start
           (cd "$BACKEND_DIR" && exec java -jar basic-framework-server/target/basic-framework-server.jar \

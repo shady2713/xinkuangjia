@@ -33,12 +33,22 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'es2020',
-      chunkSizeWarningLimit: 1200,
+      chunkSizeWarningLimit: 1000,
       rollupOptions: {
         output: {
-          manualChunks: {
-            'vendor-vue': ['vue', 'vue-router', 'pinia'],
-            'vendor-element': ['element-plus', '@element-plus/icons-vue'],
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/echarts/') || id.includes('/zrender/')) return 'vendor-echarts';
+            if (id.includes('/element-plus/') || id.includes('/@element-plus/')) return 'vendor-element';
+            if (
+              id.includes('/vue/') ||
+              id.includes('/@vue/') ||
+              id.includes('/vue-router/') ||
+              id.includes('/pinia/')
+            ) {
+              return 'vendor-vue';
+            }
+            return undefined;
           },
         },
       },

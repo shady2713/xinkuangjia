@@ -4,6 +4,8 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.pojo.CommonResult;
+import com.basicframework.framework.ratelimit.core.annotation.RateLimit;
+import com.basicframework.framework.ratelimit.core.annotation.RateLimitKeyType;
 import com.basicframework.framework.security.config.SecurityProperties;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
 import com.basicframework.module.system.controller.admin.auth.vo.AuthLoginReqVO;
@@ -146,6 +148,7 @@ public class AuthController {
      */
     @PostMapping("/refresh-token")
     @PermitAll
+    @RateLimit(count = 60, windowSeconds = 60, keyPrefix = "auth:refresh-token", keyType = RateLimitKeyType.IP)
     @Operation(summary = "刷新令牌")
     public CommonResult<AuthLoginRespVO> refreshToken(@RequestBody @Valid AuthRefreshTokenReqVO reqVO) {
         if (StrUtil.isBlank(reqVO.getRefreshToken())) {
@@ -209,6 +212,7 @@ public class AuthController {
      */
     @PostMapping("/send-sms-code")
     @PermitAll
+    @RateLimit(count = 20, windowSeconds = 60, keyPrefix = "auth:send-sms-code", keyType = RateLimitKeyType.IP)
     @Operation(summary = "发送手机验证码")
     public CommonResult<Boolean> sendLoginSmsCode(@RequestBody @Valid AuthSmsSendReqVO reqVO) {
         authService.sendSmsCode(reqVO);
@@ -223,6 +227,7 @@ public class AuthController {
      */
     @PostMapping("/reset-password")
     @PermitAll
+    @RateLimit(count = 20, windowSeconds = 60, keyPrefix = "auth:reset-password", keyType = RateLimitKeyType.IP)
     @Operation(summary = "重置密码")
     public CommonResult<Boolean> resetPassword(@RequestBody @Valid AuthResetPasswordReqVO reqVO) {
         authService.precheckSmsAttempt(reqVO.getMobile());

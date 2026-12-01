@@ -13,7 +13,6 @@ import com.basicframework.framework.common.util.validation.ValidationUtils;
 import com.basicframework.framework.datapermission.core.util.DataPermissionUtils;
 import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
-import com.basicframework.module.system.controller.admin.dept.vo.dept.DeptListReqVO;
 import com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdatePasswordReqVO;
 import com.basicframework.module.system.controller.admin.user.vo.profile.UserProfileUpdateReqVO;
 import com.basicframework.module.system.controller.admin.user.vo.user.UserImportExcelVO;
@@ -26,7 +25,6 @@ import com.basicframework.module.system.dal.mysql.user.AdminUserMapper;
 import com.basicframework.module.system.enums.common.AdminPlatformTypeEnum;
 import com.basicframework.module.system.enums.logger.LoginLogTypeEnum;
 import com.basicframework.module.system.enums.logger.LoginResultEnum;
-import com.basicframework.module.system.enums.permission.RoleCodeEnum;
 import com.basicframework.module.system.enums.security.UserTokenInvalidationReasonEnum;
 import com.basicframework.module.system.framework.security.audit.SecurityAuditService;
 import com.basicframework.module.system.framework.security.login.LoginFailureLockService;
@@ -37,7 +35,6 @@ import com.basicframework.module.system.service.permission.PermissionService;
 
 import com.google.common.annotations.VisibleForTesting;
 import jakarta.annotation.Resource;
-import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -48,7 +45,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.framework.common.util.collection.CollectionUtils.*;
@@ -85,6 +81,25 @@ public class AdminUserServiceImpl implements AdminUserService {
 
     @Resource
     private ObjectProvider<LoginFailureLockService> loginFailureLockServiceProvider;
+
+    private final AdminUserImportHelper importHelper = new AdminUserImportHelper();
+    private final AdminUserBoundaryValidator boundaryValidator = new AdminUserBoundaryValidator();
+
+    AdminUserMapper userMapper() {
+        return userMapper;
+    }
+
+    DeptService deptService() {
+        return deptService;
+    }
+
+    ApplicationContext applicationContext() {
+        return applicationContext;
+    }
+
+    PermissionService permissionServiceIfAvailable() {
+        return permissionServiceProvider != null ? permissionServiceProvider.getIfAvailable() : null;
+    }
 
     /**
      * 创建用户。
@@ -666,236 +681,48 @@ public class AdminUserServiceImpl implements AdminUserService {
      * <p>目标用户存在性及目标部门合法性必须在当前调用者的数据权限范围内校验，防止跨部门越权修改用户或将用户迁入无权部门；
      * 仅账号、手机号和邮箱的全库唯一性检查忽略数据权限，避免跨部门重名触发底层唯一索引异常。</p>
      */
-    private AdminUserDO validateUserForCreateOrUpdate(Long id, String username, String mobile, String email,
-                                               Long deptId, String userType) {
-        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
-        if (operatorId == null) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        AdminUserDO user = validateUserExists(id);
-        String resolvedUserType = AdminPlatformTypeEnum.defaultType(
-                user != null && StrUtil.isBlank(userType) ? user.getUserType() : userType);
-        if (user != null) {
-            validateUserPlatform(user, resolvedUserType);
-        }
-        if (deptId == null) {
-            validateOperatorCanAssignNullDept(operatorId);
-        } else {
-            deptService.validateDeptList(singleton(deptId));
-        }
-        DataPermissionUtils.executeIgnore(() -> {
-            validateUsernameUnique(id, username, resolvedUserType);
-            validateMobileUnique(id, mobile);
-            validateEmailUnique(id, email);
-        });
-        return user;
+    AdminUserDO validateUserForCreateOrUpdate(Long id, String username, String mobile, String email,
+                                              Long deptId, String userType) {
+        return boundaryValidator.validateUserForCreateOrUpdate(this, id, username, mobile, email, deptId, userType);
     }
 
-    /**
-     * 仅允许超级管理员或具备全部数据范围（ALL）的管理员创建/更新无部门归属（deptId 为空）账号，
-     * 防止部门受限管理员制造脱离部门管辖的孤儿账号或将用户移出可管范围。
-     */
-    private void validateOperatorCanAssignNullDept(Long operatorId) {
-        PermissionService permissionService = permissionServiceProvider != null
-                ? permissionServiceProvider.getIfAvailable() : null;
-        if (permissionService == null) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        if (permissionService.hasAnyRoles(operatorId, RoleCodeEnum.SUPER_ADMIN.getCode())) {
-            return;
-        }
-        var dataPerm = permissionService.getDeptDataPermission(operatorId);
-        if (dataPerm == null || !Boolean.TRUE.equals(dataPerm.getAll())) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-    }
-
-    /**
-     * 校验 validateUserExists 对应的输入与业务约束。
-     */
     @VisibleForTesting
     AdminUserDO validateUserExists(Long id) {
-        if (id == null) {
-            return null;
-        }
-        AdminUserDO user = userMapper.selectById(id);
-        if (user == null) {
-            throw exception(USER_NOT_EXISTS);
-        }
-        return user;
+        return boundaryValidator.validateUserExists(this, id);
     }
 
-    /**
-     * 校验用户存在并属于指定管理平台。
-     *
-     * @param id 用户编号
-     * @param userType 当前管理平台类型
-     * @return 已通过平台归属校验的用户
-     */
     @VisibleForTesting
     AdminUserDO validateUserForPlatform(Long id, String userType) {
-        if (id == null) {
-            throw exception(USER_NOT_EXISTS);
-        }
-        AdminUserDO user = validateUserExists(id);
-        validateUserPlatform(user, userType);
-        return user;
+        return boundaryValidator.validateUserForPlatform(this, id, userType);
     }
 
-    /**
-     * 一次性校验批量用户的存在性和平台归属，避免循环逐条查询。
-     *
-     * @param ids 用户编号集合
-     * @param userType 当前管理平台类型
-     * @return 去重后且保持请求顺序的用户编号
-     */
     @VisibleForTesting
     List<Long> validateUserListForPlatform(List<Long> ids, String userType) {
-        if (CollUtil.isEmpty(ids)) {
-            return Collections.emptyList();
-        }
-        List<Long> distinctIds = new ArrayList<>(new LinkedHashSet<>(ids));
-        List<AdminUserDO> users = userMapper.selectByIds(distinctIds);
-        Map<Long, AdminUserDO> userMap = convertMap(users, AdminUserDO::getId);
-        for (Long id : distinctIds) {
-            AdminUserDO user = userMap.get(id);
-            if (user == null) {
-                throw exception(USER_NOT_EXISTS);
-            }
-            validateUserPlatform(user, userType);
-        }
-        return distinctIds;
+        return boundaryValidator.validateUserListForPlatform(this, ids, userType);
     }
 
-    /**
-     * 校验用户是否属于指定管理平台。
-     *
-     * @param user 目标用户
-     * @param userType 当前管理平台类型
-     */
     private void validateUserPlatform(AdminUserDO user, String userType) {
-        // 平台类型是账号对象级权限边界，不允许任何管理端操作跨平台访问用户。
-        if (!AdminPlatformTypeEnum.isSame(user.getUserType(), userType)) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        validateOperatorCanManageTarget(user);
+        boundaryValidator.validateUserPlatform(this, user, userType);
     }
 
-    /**
-     * 校验非超管操作员不得越权修改、重置、禁用或删除持有 {@code super_admin} 角色的账号；
-     * 缺少认证操作者上下文或权限服务时按 fail-closed 拒绝，防止非 HTTP 调用绕过角色边界。
-     *
-     * <p>防止同属 {@code super_admin} 管理平台的普通子管理员通过用户管理或导入接口接管超级管理员账号。</p>
-     *
-     * @param target 目标用户
-     */
-    private void validateOperatorCanManageTarget(AdminUserDO target) {
-        if (target == null || target.getId() == null) {
-            return;
-        }
-        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
-        if (operatorId == null) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        if (Objects.equals(operatorId, target.getId())) {
-            return;
-        }
-        PermissionService permissionService = permissionServiceProvider != null
-                ? permissionServiceProvider.getIfAvailable() : null;
-        if (permissionService == null) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        boolean targetIsSuperAdmin = permissionService.hasAnyRoles(
-                target.getId(), RoleCodeEnum.SUPER_ADMIN.getCode());
-        if (targetIsSuperAdmin
-                && !permissionService.hasAnyRoles(operatorId, RoleCodeEnum.SUPER_ADMIN.getCode())) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-    }
-
-    /**
-     * 校验 validateUsernameUnique 对应的输入与业务约束。
-     */
     @VisibleForTesting
     void validateUsernameUnique(Long id, String username, String userType) {
-        if (StrUtil.isBlank(username)) {
-            return;
-        }
-        AdminUserDO user = userMapper.selectByUsernameAndUserType(
-                username, AdminPlatformTypeEnum.defaultType(userType));
-        if (user == null) {
-            return;
-        }
-        // 如果 id 为空，说明不用比较是否为相同 id 的用户
-        if (id == null) {
-            throw exception(USER_USERNAME_EXISTS);
-        }
-        if (!user.getId().equals(id)) {
-            throw exception(USER_USERNAME_EXISTS);
-        }
+        boundaryValidator.validateUsernameUnique(this, id, username, userType);
     }
 
-    /**
-     * 校验 validateEmailUnique 对应的输入与业务约束。
-     */
     @VisibleForTesting
     void validateEmailUnique(Long id, String email) {
-        if (StrUtil.isBlank(email)) {
-            return;
-        }
-        AdminUserDO user = userMapper.selectByEmail(email);
-        if (user == null) {
-            return;
-        }
-        // 如果 id 为空，说明不用比较是否为相同 id 的用户
-        if (id == null) {
-            throw exception(USER_EMAIL_EXISTS);
-        }
-        if (!user.getId().equals(id)) {
-            throw exception(USER_EMAIL_EXISTS);
-        }
+        boundaryValidator.validateEmailUnique(this, id, email);
     }
 
-    /**
-     * 校验 validateMobileUnique 对应的输入与业务约束。
-     */
     @VisibleForTesting
     void validateMobileUnique(Long id, String mobile) {
-        if (StrUtil.isBlank(mobile)) {
-            return;
-        }
-        AdminUserDO user = userMapper.selectByMobile(mobile);
-        if (user == null) {
-            return;
-        }
-        // 如果 id 为空，说明不用比较是否为相同 id 的用户
-        if (id == null) {
-            throw exception(USER_MOBILE_EXISTS);
-        }
-        if (!user.getId().equals(id)) {
-            throw exception(USER_MOBILE_EXISTS);
-        }
+        boundaryValidator.validateMobileUnique(this, id, mobile);
     }
 
-    /**
-     * 校验旧密码，并返回校验通过的当前用户。
-     *
-     * @param id          用户 id
-     * @param oldPassword 旧密码
-     * @return 当前用户
-     * @throws com.basicframework.framework.common.exception.ServiceException 用户不存在或旧密码不匹配时抛出
-     */
     @VisibleForTesting
     AdminUserDO validateOldPassword(Long id, String oldPassword) {
-        AdminUserDO user = userMapper.selectById(id);
-        if (user == null) {
-            throw exception(USER_NOT_EXISTS);
-        }
-        if (!isPasswordMatch(oldPassword, user.getPassword())
-                && !isPasswordMatchLegacy(oldPassword, user.getPassword())) {
-            throw exception(USER_PASSWORD_FAILED);
-        }
-        return user;
+        return boundaryValidator.validateOldPassword(this, id, oldPassword);
     }
 
     /**
@@ -908,115 +735,7 @@ public class AdminUserServiceImpl implements AdminUserService {
     @Override
     @Transactional(rollbackFor = Exception.class) // 添加事务，异常则回滚所有导入
     public UserImportRespVO importUserList(List<UserImportExcelVO> importUsers, boolean isUpdateSupport) {
-        // 1.1 参数校验
-        if (CollUtil.isEmpty(importUsers)) {
-            throw exception(USER_IMPORT_LIST_IS_EMPTY);
-        }
-        // 1.2 初始化密码不能为空（由环境变量 USER_INIT_PASSWORD 注入）
-        String initPassword = userInitPassword;
-        if (StrUtil.isEmpty(initPassword)) {
-            throw exception(USER_IMPORT_INIT_PASSWORD);
-        }
-        // 初始密码同样必须满足密码复杂度，并在循环外一次性计算 BCrypt 摘要，避免批量导入按行重复哈希。
-        validatePasswordPolicy(initPassword);
-        Long operatorId = SecurityFrameworkUtils.getLoginUserId();
-        if (operatorId == null) {
-            throw exception(SYSTEM_PLATFORM_ACCESS_DENIED);
-        }
-        String encodedInitPassword = encodePassword(initPassword);
-        String importUserType = getLoginUserTypeOrDefault();
-
-        // 2. 遍历，逐个创建或更新
-        UserImportRespVO respVO = UserImportRespVO.builder().createUsernames(new ArrayList<>())
-                .updateUsernames(new ArrayList<>()).failureUsernames(new LinkedHashMap<>()).build();
-        AtomicInteger index = new AtomicInteger(1);
-        Map<String, List<DeptDO>> importDeptsByName = new HashMap<>();
-        importUsers.forEach(importUser -> {
-            int currentIndex = index.getAndIncrement();
-            // 2.1.1 校验字段是否符合要求
-            try {
-                UserSaveReqVO validationRequest = BeanUtils.toBean(importUser, UserSaveReqVO.class);
-                validationRequest.setPassword(initPassword);
-                ValidationUtils.validate(validationRequest);
-            } catch (ConstraintViolationException ex) {
-                String key = StrUtil.blankToDefault(importUser.getUsername(), "第 " + currentIndex + " 行");
-                respVO.getFailureUsernames().put(key, ex.getMessage());
-                return;
-            }
-            // 2.1.2 在当前平台与数据权限范围内按名称精确匹配部门；同名多条时按行报告歧义，不任意选取
-            Long deptId = null;
-            if (StrUtil.isNotBlank(importUser.getDeptName())) {
-                List<DeptDO> depts = importDeptsByName.computeIfAbsent(
-                        importUser.getDeptName(), this::findImportDeptsByName);
-                if (depts.isEmpty()) {
-                    respVO.getFailureUsernames().put(importUser.getUsername(), "部门名称不存在");
-                    return;
-                }
-                if (depts.size() > 1) {
-                    respVO.getFailureUsernames().put(importUser.getUsername(), "部门名称存在多个匹配，无法确定所属部门");
-                    return;
-                }
-                deptId = depts.get(0).getId();
-            }
-
-            // 2.1.3 优先查询同平台存量账号；不支持更新时直接返回账号已存在，避免泄露跨部门或超管角色边界差异。
-            AdminUserDO existUser = DataPermissionUtils.executeIgnore(
-                    () -> userMapper.selectByUsernameAndUserType(importUser.getUsername(), importUserType));
-            if (existUser != null && !isUpdateSupport) {
-                respVO.getFailureUsernames().put(importUser.getUsername(), USER_USERNAME_EXISTS.getMsg());
-                return;
-            }
-            if (existUser != null && Objects.equals(operatorId, existUser.getId())
-                    && CommonStatusEnum.isDisable(importUser.getStatus())) {
-                respVO.getFailureUsernames().put(importUser.getUsername(), "不允许停用当前登录账号");
-                return;
-            }
-            try {
-                validateUserForCreateOrUpdate(existUser != null ? existUser.getId() : null,
-                        null, importUser.getMobile(), importUser.getEmail(),
-                        deptId, importUserType);
-            } catch (ServiceException ex) {
-                respVO.getFailureUsernames().put(importUser.getUsername(), ex.getMessage());
-                return;
-            }
-
-            // 2.2.1 不存在时创建新用户
-            if (existUser == null) {
-                AdminUserDO newUser = BeanUtils.toBean(importUser, AdminUserDO.class);
-                newUser.setUserType(importUserType);
-                newUser.setDeptId(deptId);
-                newUser.setPassword(encodedInitPassword);
-                newUser.setPasswordChangeRequired(true);
-                userMapper.insert(newUser);
-                respVO.getCreateUsernames().add(importUser.getUsername());
-                return;
-            }
-            // 2.2.2 已存在且允许更新，若状态变更为停用则发布下线事件清理令牌
-            AdminUserDO updateUser = BeanUtils.toBean(importUser, AdminUserDO.class);
-            updateUser.setId(existUser.getId());
-            updateUser.setDeptId(deptId);
-            userMapper.updateById(updateUser);
-            if (importUser.getStatus() != null && !Objects.equals(existUser.getStatus(), importUser.getStatus())) {
-                applicationContext.publishEvent(
-                        new UserStatusChangedEvent(existUser.getId(), UserTypeEnum.ADMIN.getValue(), importUser.getStatus()));
-            }
-            respVO.getUpdateUsernames().add(importUser.getUsername());
-        });
-        return respVO;
-    }
-
-    /**
-     * 在当前平台与数据权限范围内按名称精确查找导入部门。
-     *
-     * @param deptName 部门名称
-     * @return 名称完全一致的可见部门
-     */
-    private List<DeptDO> findImportDeptsByName(String deptName) {
-        DeptListReqVO query = new DeptListReqVO();
-        query.setName(deptName);
-        return deptService.getDeptList(query).stream()
-                .filter(dept -> Objects.equals(dept.getName(), deptName))
-                .toList();
+        return importHelper.importUserList(this, importUsers, isUpdateSupport, userInitPassword);
     }
 
     /**
@@ -1097,7 +816,7 @@ public class AdminUserServiceImpl implements AdminUserService {
      * @param password 明文密码
      * @throws ServiceException 不满足复杂度时抛出
      */
-    private void validatePasswordPolicy(String password) {
+    void validatePasswordPolicy(String password) {
         if (!ValidationUtils.isPassword(password)) {
             throw exception(PASSWORD_POLICY_NOT_MATCH);
         }
@@ -1116,7 +835,7 @@ public class AdminUserServiceImpl implements AdminUserService {
      * @param password 密码
      * @return 加密后的密码
      */
-    private String encodePassword(String password) {
+    String encodePassword(String password) {
         return passwordEncoder.encode(password);
     }
 

@@ -136,11 +136,18 @@ class OAuth2ClientServiceImplTest {
         verify(oauth2ClientMapper, never()).insert(any(OAuth2ClientDO.class));
     }
 
-    /** 验证非 super_admin 平台操作者及缺少登录上下文时按 fail-closed 拒绝管理 OAuth2 客户端。 */
+    /** 验证非 super_admin 平台操作者及缺少登录上下文时按 fail-closed 拒绝管理与查询 OAuth2 客户端。 */
     @Test
     void rejectsNonSuperAdminPlatformOperator() {
         SecurityContextHolder.clearContext();
         assertThatThrownBy(() -> oauth2ClientService.deleteOAuth2Client(1L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> oauth2ClientService.getOAuth2Client(1L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> oauth2ClientService.getOAuth2ClientPage(
+                new com.basicframework.module.system.controller.admin.oauth2.vo.client.OAuth2ClientPageReqVO()))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
 
@@ -155,7 +162,15 @@ class OAuth2ClientServiceImplTest {
         assertThatThrownBy(() -> oauth2ClientService.deleteOAuth2Client(1L))
                 .isInstanceOfSatisfying(ServiceException.class,
                         ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> oauth2ClientService.getOAuth2Client(1L))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
+        assertThatThrownBy(() -> oauth2ClientService.getOAuth2ClientPage(
+                new com.basicframework.module.system.controller.admin.oauth2.vo.client.OAuth2ClientPageReqVO()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
         verify(oauth2ClientMapper, never()).deleteById(any(Long.class));
+        verify(oauth2ClientMapper, never()).selectById(any(Long.class));
     }
 
     /** 验证更新时未变化的历史授权类型原样保留。 */

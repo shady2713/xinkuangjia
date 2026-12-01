@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.object.BeanUtils;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.module.system.controller.admin.dict.vo.type.DictTypePageReqVO;
 import com.basicframework.module.system.controller.admin.dict.vo.type.DictTypeSaveReqVO;
 import com.basicframework.module.system.dal.dataobject.dict.DictTypeDO;
@@ -12,12 +13,14 @@ import com.google.common.annotations.VisibleForTesting;
 import jakarta.annotation.Resource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Objects;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.*;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * 字典类型 Service 实现类
@@ -73,6 +76,9 @@ public class DictTypeServiceImpl implements DictTypeService {
      * @return 新字典类型编号
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_TYPE_TYPE, subType = SYSTEM_DICT_TYPE_CREATE_SUB_TYPE, bizId = "#result",
+            action = SYSTEM_DICT_TYPE_CREATE_SUCCESS)
     public Long createDictType(DictTypeSaveReqVO createReqVO) {
         String normalizedName = StrUtil.trim(createReqVO.getName());
         String normalizedType = StrUtil.trim(createReqVO.getType());
@@ -96,6 +102,9 @@ public class DictTypeServiceImpl implements DictTypeService {
      * @param updateReqVO 更新请求
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_TYPE_TYPE, subType = SYSTEM_DICT_TYPE_UPDATE_SUB_TYPE, bizId = "#updateReqVO.id",
+            action = SYSTEM_DICT_TYPE_UPDATE_SUCCESS)
     public void updateDictType(DictTypeSaveReqVO updateReqVO) {
         // 校验自己存在
         DictTypeDO existing = validateDictTypeExists(updateReqVO.getId());
@@ -124,6 +133,9 @@ public class DictTypeServiceImpl implements DictTypeService {
      * @param id 字典类型编号
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_TYPE_TYPE, subType = SYSTEM_DICT_TYPE_DELETE_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_DICT_TYPE_DELETE_SUCCESS)
     public void deleteDictType(Long id) {
         // 校验是否存在
         DictTypeDO dictType = validateDictTypeExists(id);
@@ -141,6 +153,9 @@ public class DictTypeServiceImpl implements DictTypeService {
      * @param ids 字典类型编号列表
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_DICT_TYPE_TYPE, subType = SYSTEM_DICT_TYPE_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_DICT_TYPE_DELETE_LIST_SUCCESS, batchIds = "#ids")
     public void deleteDictTypeList(List<Long> ids) {
         if (CollUtil.isEmpty(ids)) {
             return;

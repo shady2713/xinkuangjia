@@ -9,6 +9,7 @@ import com.basicframework.framework.common.enums.UserTypeEnum;
 import com.basicframework.framework.common.exception.ServiceException;
 import com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants;
 import com.basicframework.framework.common.pojo.PageResult;
+import com.basicframework.framework.operatelog.core.annotation.OperateLog;
 import com.basicframework.framework.security.config.SecurityProperties;
 import com.basicframework.framework.security.core.LoginUser;
 
@@ -44,10 +45,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
-import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
-import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0;
+import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.*;
 import static com.basicframework.framework.common.util.collection.CollectionUtils.convertSet;
 import static com.basicframework.module.system.enums.ErrorCodeConstants.SYSTEM_PLATFORM_ACCESS_DENIED;
+import static com.basicframework.module.system.enums.LogRecordConstants.*;
 
 /**
  * OAuth2.0 Token Service 实现类
@@ -269,6 +270,9 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_OAUTH2_TOKEN_TYPE, subType = SYSTEM_OAUTH2_TOKEN_DELETE_SUB_TYPE, bizId = "#id",
+            action = SYSTEM_OAUTH2_TOKEN_DELETE_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_OAUTH2_TOKEN_DELETE_FAIL)
     public OAuth2AccessTokenDO removeAccessTokenById(Long id, String operatorPlatformType) {
         if (id == null) {
             return null;
@@ -296,6 +300,9 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_OAUTH2_TOKEN_TYPE, subType = SYSTEM_OAUTH2_TOKEN_DELETE_LIST_SUB_TYPE,
+            action = SYSTEM_OAUTH2_TOKEN_DELETE_LIST_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_OAUTH2_TOKEN_DELETE_LIST_FAIL, batchIds = "#ids")
     public List<OAuth2AccessTokenDO> removeAccessTokenByIds(Collection<Long> ids, String operatorPlatformType) {
         if (CollUtil.isEmpty(ids)) {
             return Collections.emptyList();

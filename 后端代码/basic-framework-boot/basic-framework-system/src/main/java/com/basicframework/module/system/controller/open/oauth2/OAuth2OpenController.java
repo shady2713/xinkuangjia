@@ -1,11 +1,16 @@
 package com.basicframework.module.system.controller.open.oauth2;
 
 import cn.hutool.core.util.StrUtil;
+import com.basicframework.framework.common.exception.ServiceException;
 import com.basicframework.framework.common.pojo.CommonResult;
 import com.basicframework.framework.common.util.http.HttpUtils;
+import com.basicframework.framework.common.util.servlet.ServletUtils;
+import com.basicframework.framework.ratelimit.core.annotation.RateLimit;
+import com.basicframework.framework.ratelimit.core.annotation.RateLimitKeyType;
 import com.basicframework.module.system.controller.open.oauth2.vo.OAuth2OpenTokenRespVO;
 import com.basicframework.module.system.dal.dataobject.oauth2.OAuth2AccessTokenDO;
 import com.basicframework.module.system.enums.oauth2.OAuth2GrantTypeEnum;
+import com.basicframework.module.system.framework.security.login.OAuth2TokenFailureLockService;
 import com.basicframework.module.system.service.oauth2.OAuth2ClientService;
 import com.basicframework.module.system.service.oauth2.OAuth2GrantService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -46,6 +51,8 @@ public class OAuth2OpenController {
     private OAuth2ClientService oauth2ClientService;
     @Resource
     private OAuth2GrantService oauth2GrantService;
+    @Resource
+    private OAuth2TokenFailureLockService oauth2TokenFailureLockService;
 
     /**
      * 校验客户端凭据和授权范围后签发客户端模式令牌。
@@ -59,6 +66,7 @@ public class OAuth2OpenController {
      */
     @PostMapping("/token")
     @PermitAll
+    @RateLimit(count = 60, windowSeconds = 60, keyPrefix = "oauth2-token", keyType = RateLimitKeyType.IP)
     @Operation(summary = "第三方客户端模式获取访问令牌")
     public CommonResult<OAuth2OpenTokenRespVO> token(
             @RequestParam("grant_type") @Size(max = 64, message = "授权类型长度不能超过 64 个字符") String grantType,
@@ -85,8 +93,23 @@ public class OAuth2OpenController {
         }
 
         List<String> scopes = splitScope(scope);
+        String clientIp = ServletUtils.getClientIP(request);
+        // 在进入 BCrypt 密钥校验前按 clientId + IP 双维度检查失败锁定，阻断撞库与 CPU 耗尽。
+        if (oauth2TokenFailureLockService != null) {
+            oauth2TokenFailureLockService.assertNotLocked(clientId, clientIp);
+        }
         // 先校验密钥、授权方式和 scope，再创建令牌，避免无权限客户端拿到 token。
-        oauth2ClientService.validOAuthClientFromCache(clientId, clientSecret, grantType, scopes);
+        try {
+            oauth2ClientService.validOAuthClientFromCache(clientId, clientSecret, grantType, scopes);
+        } catch (ServiceException ex) {
+            if (oauth2TokenFailureLockService != null) {
+                oauth2TokenFailureLockService.recordFailure(clientId, clientIp);
+            }
+            throw ex;
+        }
+        if (oauth2TokenFailureLockService != null) {
+            oauth2TokenFailureLockService.clearFailures(clientId, clientIp);
+        }
         OAuth2AccessTokenDO accessToken = oauth2GrantService.grantClientCredentials(clientId, scopes);
 
         long expiresIn = Math.max(0, ChronoUnit.SECONDS.between(LocalDateTime.now(), accessToken.getExpiresTime()));

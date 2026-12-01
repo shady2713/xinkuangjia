@@ -85,6 +85,9 @@ public class FileController {
      */
     @PostMapping("/upload")
     @PreAuthorize("isAuthenticated()")
+    @com.basicframework.framework.ratelimit.core.annotation.RateLimit(
+            count = 60, windowSeconds = 60, keyPrefix = "file-upload",
+            keyType = com.basicframework.framework.ratelimit.core.annotation.RateLimitKeyType.USER)
     @Operation(summary = "上传文件", description = "模式一：后端上传文件")
     @Parameter(name = "file", description = "文件附件", required = true,
             schema = @Schema(type = "string", format = "binary"))
@@ -140,6 +143,9 @@ public class FileController {
      */
     @GetMapping("/presigned-url")
     @PreAuthorize("isAuthenticated()")
+    @com.basicframework.framework.ratelimit.core.annotation.RateLimit(
+            count = 60, windowSeconds = 60, keyPrefix = "file-presign",
+            keyType = com.basicframework.framework.ratelimit.core.annotation.RateLimitKeyType.USER)
     @Operation(summary = "获取文件预签名地址（上传）", description = "模式二：前端直传对象存储")
     @Parameters({
             @Parameter(name = "name", description = "文件名称", required = true),
@@ -228,6 +234,9 @@ public class FileController {
      */
     @GetMapping("/content/**")
     @PermitAll
+    @com.basicframework.framework.ratelimit.core.annotation.RateLimit(
+            count = 120, windowSeconds = 60, keyPrefix = "file-content",
+            keyType = com.basicframework.framework.ratelimit.core.annotation.RateLimitKeyType.IP)
     @Operation(summary = "下载公开文件")
     public void getFileContent(HttpServletRequest request,
                                HttpServletResponse response) throws Exception {
