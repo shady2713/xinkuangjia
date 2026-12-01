@@ -499,13 +499,19 @@ class PermissionServiceImplSecurityTest {
         assertThat(permissionService.canManageCreatorResource(2L, "53")).isFalse();
     }
 
-    /** 验证同平台墓碑仍保持原受限授权：业务平台全部数据范围操作者不属于新管理平台，不可管理。 */
+    /** 验证同平台软删除墓碑允许本平台全部数据范围管理员接管，避免业务平台离职员工附件成为孤儿死锁，但仍拒绝跨平台与非全量操作者。 */
     @Test
-    void canManageCreatorResourceRejectsBusinessPlatformTombstoneForBusinessAllScope() {
+    void canManageCreatorResourceAllowsBusinessAllScopeForSamePlatformTombstoneAndRejectsCrossPlatformOrLimited() {
         givenOperator(3L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), true);
+        givenOperator(4L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), false);
         givenInactiveCreator(54L, ownerProjection(54L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType(), 100L, true));
+        givenInactiveCreator(55L, ownerProjection(55L, null, 100L, true));
+        givenInactiveCreator(56L, ownerProjection(56L, AdminPlatformTypeEnum.SUPER_ADMIN.getType(), 100L, true));
 
-        assertThat(permissionService.canManageCreatorResource(3L, "54")).isFalse();
+        assertThat(permissionService.canManageCreatorResource(3L, "54")).isTrue();
+        assertThat(permissionService.canManageCreatorResource(3L, "55")).isTrue();
+        assertThat(permissionService.canManageCreatorResource(3L, "56")).isFalse();
+        assertThat(permissionService.canManageCreatorResource(4L, "54")).isFalse();
     }
 
     /** 验证真实缺失的创建者沿用原无归属兜底：仅新管理平台全部数据范围操作者可管理。 */

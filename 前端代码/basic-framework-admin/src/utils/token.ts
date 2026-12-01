@@ -155,17 +155,29 @@ function lockKeyFor(id: string): string {
   return LOCK_KEY_PREFIX + id;
 }
 
-/** Returns `id` only while that login's own marker is present and well-formed. */
+function newLockNonce(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function isLockTokenFor(value: string | null, id: string): value is string {
+  if (!value) return false;
+  return value === id || (value.startsWith(`${id}:`) && value.length > id.length + 1);
+}
+
+/** Returns the lock token only while that login's own marker is present and well-formed. */
 function readLockMarker(id: string | null): string | null {
   if (!id) return null;
   try {
-    return localStorage.getItem(lockKeyFor(id)) === id ? id : null;
+    const raw = localStorage.getItem(lockKeyFor(id));
+    return isLockTokenFor(raw, id) ? raw : null;
   } catch {
     return null;
   }
 }
 
-/** Login ID whose own marker was last read as present; null when the current login is unlocked. */
+/** Current login's active lock token (unique per lock round); null when unlocked. */
 const lockMarker = shallowRef<string | null>(readLockMarker(session.value.sessionId));
 
 function syncLockMarker(): void {
@@ -226,7 +238,7 @@ export function platformFromUserType(userType: string | null | undefined): Login
 /** True only while the stored lock marker names the current login; stale markers are ignored. */
 export const sessionLocked = computed(() => {
   const id = session.value.sessionId;
-  return id !== null && lockMarker.value === id;
+  return id !== null && isLockTokenFor(lockMarker.value, id);
 });
 
 /** Lock state re-read from storage first, so a queued StorageEvent cannot race. */
@@ -243,14 +255,20 @@ export function setLogoutPending(owner: string, pending: boolean): void {
   else localStorage.removeItem(key);
 }
 
+/** Returns the active per-lock token only when `owner` is current, locked, and not logging out. */
+export function getLockToken(owner: string): string | null {
+  if (!isSessionLocked() || session.value.sessionId !== owner) return null;
+  if (localStorage.getItem(LOGOUT_KEY_PREFIX + owner) !== null) return null;
+  return lockMarker.value;
+}
+
 export function canUnlockSession(owner: string): boolean {
-  return isSessionLocked() && session.value.sessionId === owner
-    && localStorage.getItem(LOGOUT_KEY_PREFIX + owner) === null;
+  return getLockToken(owner) !== null;
 }
 
 /**
- * Locks the given login in every tab sharing it. A legacy record whose ID is tab-local is first
- * persisted with that ID, so the marker survives reload and binds same-session tabs.
+ * Locks the given login in every tab sharing it with a fresh per-lock nonce. A legacy record whose ID
+ * is tab-local is first persisted with that ID, so the marker survives reload and binds same-session tabs.
  */
 export function lockSession(expectedSessionId: string): boolean {
   const currentId = getSessionId();
@@ -265,14 +283,17 @@ export function lockSession(expectedSessionId: string): boolean {
   if (persistedId !== currentId) {
     persistSession({ ...session.value });
   }
-  localStorage.setItem(lockKeyFor(currentId), currentId);
+  localStorage.setItem(lockKeyFor(currentId), `${currentId}:${newLockNonce()}`);
   syncLockMarker();
   return true;
 }
 
-/** Clears the lock only for the given login; never removes a marker naming another login. */
-export function unlockSession(expectedSessionId: string): boolean {
+/** Clears the lock only for the given login (and matching lock round when provided). */
+export function unlockSession(expectedSessionId: string, expectedLockToken?: string): boolean {
   if (getSessionId() !== expectedSessionId) return false;
+  if (expectedLockToken !== undefined && readLockMarker(expectedSessionId) !== expectedLockToken) {
+    return false;
+  }
   removeLockMarkerFor(expectedSessionId);
   return true;
 }

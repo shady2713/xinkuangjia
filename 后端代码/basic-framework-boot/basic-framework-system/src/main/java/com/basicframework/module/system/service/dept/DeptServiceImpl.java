@@ -425,8 +425,7 @@ public class DeptServiceImpl implements DeptService {
         if (operatorId != null && userService != null) {
             String loginType = userService.getLoginUserTypeOrDefault();
             list = new ArrayList<>(list.stream()
-                    .filter(dept -> StrUtil.isBlank(dept.getRoleType())
-                            || AdminPlatformTypeEnum.isSame(dept.getRoleType(), loginType))
+                    .filter(dept -> AdminPlatformTypeEnum.isSame(dept.getRoleType(), loginType))
                     .toList());
         }
         list.sort(Comparator.comparing(DeptDO::getSort));

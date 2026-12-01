@@ -277,6 +277,90 @@ class OperateLogFailureAuditProxyTest {
         assertNoLeak(dto, ex.getMessage());
     }
 
+    // ========== PermissionServiceImpl.assignRoleMenu ==========
+
+    @Test
+    void assignRoleMenuSuccessRecordsOnceAfterCommitWithBatchIds() {
+        RoleDO role = customRole(5L, "菜单授权角色");
+        when(roleService.getRole(5L)).thenReturn(role);
+        when(roleService.hasAnySuperAdmin(any())).thenReturn(true);
+        com.basicframework.module.system.dal.dataobject.permission.MenuDO m1 =
+                new com.basicframework.module.system.dal.dataobject.permission.MenuDO();
+        m1.setId(101L);
+        m1.setMenuType(BUSINESS);
+        com.basicframework.module.system.dal.dataobject.permission.MenuDO m2 =
+                new com.basicframework.module.system.dal.dataobject.permission.MenuDO();
+        m2.setId(102L);
+        m2.setMenuType(BUSINESS);
+        Set<Long> menuIds = new java.util.LinkedHashSet<>(List.of(101L, 102L));
+        PermissionServiceImpl target = permissionServiceTarget();
+        MenuService menuServiceMock = (MenuService) ReflectionTestUtils.getField(target, "menuService");
+        when(menuServiceMock.getMenuList(menuIds)).thenReturn(List.of(m1, m2));
+        doReturn(List.of(customRole(2L, "超管"))).when(target).getEnableUserRoleListByUserIdFromCache(OPERATOR_ID);
+        PermissionService service = proxy(target);
+
+        service.assignRoleMenu(5L, menuIds);
+
+        OperateLogCreateReqDTO dto = singleEmissionAfterCommit();
+        assertCommonMetadata(dto, "角色管理", "分配角色菜单", 5L);
+        assertThat(dto.getAction()).isEqualTo("为编号为【5】的角色分配了菜单权限");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"SUCCESS\",\"count\":2,\"ids\":[101,102]}");
+        assertNoLeak(dto, "菜单授权角色");
+    }
+
+    @Test
+    void assignRoleMenuRejectionRecordsFailureAfterRollback() {
+        when(roleService.getRole(6L)).thenReturn(null);
+        PermissionService service = proxy(permissionServiceTarget());
+
+        ServiceException ex = catchServiceException(
+                () -> service.assignRoleMenu(6L, new java.util.LinkedHashSet<>(List.of(101L))));
+
+        assertThat(ex.getCode()).isEqualTo(ErrorCodeConstants.ROLE_NOT_EXISTS.getCode());
+        OperateLogCreateReqDTO dto = singleEmissionAfterRollback();
+        assertCommonMetadata(dto, "角色管理", "分配角色菜单", 6L);
+        assertThat(dto.getAction()).isEqualTo("为编号为【6】的角色分配菜单权限失败");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"FAILURE\",\"count\":1,\"ids\":[101]}");
+        assertNoLeak(dto, ex.getMessage());
+    }
+
+    // ========== PermissionServiceImpl.assignUserRole ==========
+
+    @Test
+    void assignUserRoleSuccessRecordsOnceAfterCommitWithBatchIds() {
+        when(adminUserService.getUser(9L)).thenReturn(user(9L, BUSINESS));
+        when(roleService.hasAnySuperAdmin(any())).thenReturn(true);
+        Set<Long> roleIds = new java.util.LinkedHashSet<>(List.of(20L, 21L));
+        when(roleService.getRoleList(roleIds)).thenReturn(List.of(customRole(20L, "角色A"), customRole(21L, "角色B")));
+        PermissionServiceImpl target = permissionServiceTarget();
+        doReturn(List.of(customRole(2L, "超管"))).when(target).getEnableUserRoleListByUserIdFromCache(OPERATOR_ID);
+        PermissionService service = proxy(target);
+
+        service.assignUserRole(9L, roleIds);
+
+        OperateLogCreateReqDTO dto = singleEmissionAfterCommit();
+        assertCommonMetadata(dto, "用户管理", "分配用户角色", 9L);
+        assertThat(dto.getAction()).isEqualTo("为编号为【9】的用户分配了角色");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"SUCCESS\",\"count\":2,\"ids\":[20,21]}");
+        assertNoLeak(dto, "角色A", "角色B");
+    }
+
+    @Test
+    void assignUserRoleRejectionRecordsFailureAfterRollback() {
+        when(adminUserService.getUser(9L)).thenReturn(null);
+        PermissionService service = proxy(permissionServiceTarget());
+
+        ServiceException ex = catchServiceException(
+                () -> service.assignUserRole(9L, new java.util.LinkedHashSet<>(List.of(20L))));
+
+        assertThat(ex.getCode()).isEqualTo(ErrorCodeConstants.USER_NOT_EXISTS.getCode());
+        OperateLogCreateReqDTO dto = singleEmissionAfterRollback();
+        assertCommonMetadata(dto, "用户管理", "分配用户角色", 9L);
+        assertThat(dto.getAction()).isEqualTo("为编号为【9】的用户分配角色失败");
+        assertThat(dto.getExtra()).isEqualTo("{\"result\":\"FAILURE\",\"count\":1,\"ids\":[20]}");
+        assertNoLeak(dto, ex.getMessage());
+    }
+
     // ========== 辅助方法 ==========
 
     private AdminUserServiceImpl adminUserServiceTarget() {

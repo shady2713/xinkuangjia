@@ -431,6 +431,13 @@ service.interceptors.response.use(
         return Promise.reject(createHandledError(blobMsg, !config?._silent));
       }
     }
+    const errorBody = error.response?.data;
+    if (errorBody && typeof errorBody === 'object' && typeof errorBody.code === 'number' && errorBody.code !== 0) {
+      if (errorBody.code === 401 && config) {
+        return handleUnauthorized(config);
+      }
+      handleBusinessErrorCode(errorBody.code, config);
+    }
     const msg = resolveErrorMessage(error);
     if (!config?._silent) {
       showErrorToast(msg);

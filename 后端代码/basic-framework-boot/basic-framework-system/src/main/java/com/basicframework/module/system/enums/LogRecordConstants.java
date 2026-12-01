@@ -22,6 +22,9 @@ public interface LogRecordConstants {
     String SYSTEM_USER_DELETE_LIST_SUB_TYPE = "批量删除用户";
     String SYSTEM_USER_DELETE_LIST_SUCCESS = "批量删除了用户";
     String SYSTEM_USER_DELETE_LIST_FAIL = "批量删除用户失败";
+    String SYSTEM_USER_ASSIGN_ROLE_SUB_TYPE = "分配用户角色";
+    String SYSTEM_USER_ASSIGN_ROLE_SUCCESS = "为编号为【#{#userId}】的用户分配了角色";
+    String SYSTEM_USER_ASSIGN_ROLE_FAIL = "为编号为【#{#userId}】的用户分配角色失败";
 
     String SYSTEM_ROLE_TYPE = "角色管理";
     String SYSTEM_ROLE_CREATE_SUB_TYPE = "创建角色";
@@ -36,5 +39,8 @@ public interface LogRecordConstants {
     String SYSTEM_ROLE_DATA_SCOPE_SUB_TYPE = "分配角色数据范围";
     String SYSTEM_ROLE_DATA_SCOPE_SUCCESS = "将编号为【#{#roleId}】的角色数据范围设置为【#{#dataScope}】";
     String SYSTEM_ROLE_DATA_SCOPE_FAIL = "将编号为【#{#roleId}】的角色数据范围设置为【#{#dataScope}】失败";
+    String SYSTEM_ROLE_ASSIGN_MENU_SUB_TYPE = "分配角色菜单";
+    String SYSTEM_ROLE_ASSIGN_MENU_SUCCESS = "为编号为【#{#roleId}】的角色分配了菜单权限";
+    String SYSTEM_ROLE_ASSIGN_MENU_FAIL = "为编号为【#{#roleId}】的角色分配菜单权限失败";
 
 }

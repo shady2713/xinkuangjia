@@ -284,6 +284,30 @@ class AdminAuthServiceImplTest {
         verify(userService).updateUserLogin(eq(user.getId()), isNull());
     }
 
+    /** 验证密码登录将已校验密码哈希传给签发链路；若并发改密导致签发拒绝，不落库成功登录日志。 */
+    @Test
+    void loginPassesVerifiedPasswordHashAndSkipsSuccessLogOnRejection() {
+        authService.setCaptchaEnable(false);
+        String platform = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
+        AdminUserDO user = buildUser("race-user", platform);
+        user.setStatus(CommonStatusEnum.ENABLE.getStatus());
+        user.setPassword("$2a$10$verifiedHash");
+        when(userService.getUserByUsernameAndType("race-user", platform)).thenReturn(user);
+        when(userService.isPasswordMatch("Valid#Pass1", "$2a$10$verifiedHash")).thenReturn(true);
+        when(oauth2TokenService.createAccessToken(
+                eq(user.getId()), eq(UserTypeEnum.ADMIN.getValue()),
+                eq(OAuth2ClientConstants.CLIENT_ID_SYSTEM), isNull(), eq("$2a$10$verifiedHash")))
+                .thenThrow(exception(com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.UNAUTHORIZED));
+
+        assertThatThrownBy(() -> authService.login(AuthLoginReqVO.builder()
+                .username("race-user").password("Valid#Pass1").build()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(
+                                com.basicframework.framework.common.exception.enums.GlobalErrorCodeConstants.UNAUTHORIZED.getCode()));
+        verify(loginLogService, never()).createLoginLog(any());
+        verify(userService, never()).updateUserLogin(any(), any());
+    }
+
     /** 验证发送短信验证码在验证码开启时必须通过图形验证码校验，且不透出底层异常细节。 */
     @Test
     void sendSmsCodeRejectsInvalidCaptchaAndSanitizesError() {

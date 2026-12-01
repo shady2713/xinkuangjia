@@ -23,6 +23,7 @@ import {
   canUnlockSession,
   clearTokens,
   getAccessToken,
+  getLockToken,
   getSessionId,
   type LoginPlatform,
   loginSession,
@@ -159,7 +160,7 @@ export const useUserStore = defineStore('user', () => {
    * Unlocks by a regular password login of the same account on the same platform.
    * The plaintext is only a parameter here and is encrypted immediately. New tokens are
    * installed (keeping the login ID) and the old pair revoked only while `identity.owner` is
-   * still locked and current. Logout invalidates every pending attempt for that login.
+   * still locked with the exact same per-lock nonce. Logout invalidates every pending attempt.
    */
   async function unlockByPassword(
     identity: LockIdentity,
@@ -167,8 +168,17 @@ export const useUserStore = defineStore('user', () => {
     captchaVerification?: string,
   ): Promise<void> {
     const completedAtStart = completedLocks;
+    const lockTokenAtStart = getLockToken(identity.owner);
+    if (!lockTokenAtStart) {
+      throw new CanceledError('锁屏会话已变化');
+    }
+    const expectedLockToken: string = lockTokenAtStart;
     function assertLockedOwner() {
-      if (!canUnlockSession(identity.owner) || completedLocks !== completedAtStart) {
+      if (
+        !canUnlockSession(identity.owner)
+        || getLockToken(identity.owner) !== expectedLockToken
+        || completedLocks !== completedAtStart
+      ) {
         throw new CanceledError('锁屏会话已变化');
       }
     }
@@ -195,7 +205,9 @@ export const useUserStore = defineStore('user', () => {
         if (!setTokens(issued.accessToken, issued.refreshToken, issued.passwordChangeRequired, identity.owner)) {
           return null;
         }
-        unlockSession(identity.owner);
+        if (!unlockSession(identity.owner, expectedLockToken)) {
+          return null;
+        }
         return previous;
       });
       if (previousAccess === null) throw new CanceledError('锁屏会话已变化');

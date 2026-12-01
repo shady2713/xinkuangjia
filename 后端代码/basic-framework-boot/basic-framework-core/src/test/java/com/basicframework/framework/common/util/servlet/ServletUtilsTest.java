@@ -162,6 +162,29 @@ class ServletUtilsTest {
         assertThat(ServletUtils.getClientIP(request)).isEqualTo("198.51.100.7");
     }
 
+    /** 验证显式配置 {@code none}（不区分大小写）时静默禁用全部转发头信任且不产生告警日志。 */
+    @Test
+    void explicitNoneDisablesForwardedHeadersWithoutWarning() {
+        ListAppender<ILoggingEvent> appender = attachAppender();
+        try {
+            ServletUtils.setTrustedProxies(List.of(" NONE "));
+        } finally {
+            detachAppender(appender);
+        }
+        assertThat(appender.list).isEmpty();
+
+        MockHttpServletRequest intranet = new MockHttpServletRequest();
+        intranet.setRemoteAddr("172.18.0.5");
+        intranet.addHeader("X-Forwarded-For", "198.51.100.7");
+        intranet.addHeader("X-Real-IP", "198.51.100.8");
+        assertThat(ServletUtils.getClientIP(intranet)).isEqualTo("172.18.0.5");
+
+        MockHttpServletRequest loopback = new MockHttpServletRequest();
+        loopback.setRemoteAddr("127.0.0.1");
+        loopback.addHeader("X-Forwarded-For", "198.51.100.9");
+        assertThat(ServletUtils.getClientIP(loopback)).isEqualTo("127.0.0.1");
+    }
+
     private static ListAppender<ILoggingEvent> attachAppender() {
         ListAppender<ILoggingEvent> appender = new ListAppender<>();
         appender.start();

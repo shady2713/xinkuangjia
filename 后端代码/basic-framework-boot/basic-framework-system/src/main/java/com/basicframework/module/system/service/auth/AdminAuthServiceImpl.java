@@ -1,6 +1,7 @@
 package com.basicframework.module.system.service.auth;
 
 import cn.hutool.core.util.ObjectUtil;
+import cn.hutool.core.util.StrUtil;
 import com.anji.captcha.model.common.ResponseModel;
 import com.anji.captcha.model.vo.CaptchaVO;
 import com.anji.captcha.service.CaptchaService;
@@ -265,9 +266,10 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     public AuthLoginRespVO login(AuthLoginReqVO reqVO) {
         validateCaptchaIfNotPrechecked(reqVO);
         String expectedUserType = AdminPlatformTypeEnum.BUSINESS_ADMIN.getType();
-        AdminUserDO user = authenticate(reqVO.getUsername(), reqVO.getPassword(), expectedUserType);
+        AdminUserDO user = authenticateForTokenIssuance(reqVO.getUsername(), reqVO.getPassword(), expectedUserType);
         validateLoginUserType(user, reqVO.getUsername(), expectedUserType);
-        return createTokenAfterLoginSuccess(user, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME);
+        return createTokenAfterLoginSuccess(user, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME,
+                user.getPassword());
     }
 
     /**
@@ -281,9 +283,25 @@ public class AdminAuthServiceImpl implements AdminAuthService {
     public AuthLoginRespVO superAdminLogin(AuthLoginReqVO reqVO) {
         validateCaptchaIfNotPrechecked(reqVO);
         String expectedUserType = AdminPlatformTypeEnum.SUPER_ADMIN.getType();
-        AdminUserDO user = authenticate(reqVO.getUsername(), reqVO.getPassword(), expectedUserType);
+        AdminUserDO user = authenticateForTokenIssuance(reqVO.getUsername(), reqVO.getPassword(), expectedUserType);
         validateLoginUserType(user, reqVO.getUsername(), expectedUserType);
-        return createTokenAfterLoginSuccess(user, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME);
+        return createTokenAfterLoginSuccess(user, reqVO.getUsername(), LoginLogTypeEnum.LOGIN_USERNAME,
+                user.getPassword());
+    }
+
+    /**
+     * 执行登录认证；若本次触发了历史哈希升级，则回读最新密码哈希以供令牌签发阶段在用户行锁内复核凭据一致性。
+     */
+    private AdminUserDO authenticateForTokenIssuance(String username, String password, String expectedUserType) {
+        AdminUserDO user = authenticate(username, password, expectedUserType);
+        if (StrUtil.isNotEmpty(user.getPassword()) && !userService.isPasswordMatch(password, user.getPassword())) {
+            AdminUserDO refreshed = userService.getUser(user.getId());
+            if (refreshed == null || !userService.isPasswordMatch(password, refreshed.getPassword())) {
+                throw exception(ErrorCodeConstants.AUTH_LOGIN_BAD_CREDENTIALS);
+            }
+            return refreshed;
+        }
+        return user;
     }
 
     /**
@@ -471,9 +489,20 @@ public class AdminAuthServiceImpl implements AdminAuthService {
      * 登录成功后签发内部客户端访问令牌并附带首次改密标记。
      */
     private AuthLoginRespVO createTokenAfterLoginSuccess(AdminUserDO user, String username, LoginLogTypeEnum logType) {
+        return createTokenAfterLoginSuccess(user, username, logType, null);
+    }
+
+    /**
+     * 登录成功后签发内部客户端访问令牌并附带首次改密标记；若提供预期密码哈希，则在用户行锁内复核未被并发改密。
+     */
+    private AuthLoginRespVO createTokenAfterLoginSuccess(AdminUserDO user, String username,
+                                                         LoginLogTypeEnum logType, String expectedPasswordHash) {
+        OAuth2AccessTokenDO accessTokenDO = StrUtil.isNotEmpty(expectedPasswordHash)
+                ? oauth2TokenService.createAccessToken(user.getId(), getUserType().getValue(),
+                        OAuth2ClientConstants.CLIENT_ID_SYSTEM, null, expectedPasswordHash)
+                : oauth2TokenService.createAccessToken(user.getId(), getUserType().getValue(),
+                        OAuth2ClientConstants.CLIENT_ID_SYSTEM, null);
         createLoginLog(user.getId(), username, logType, LoginResultEnum.SUCCESS);
-        OAuth2AccessTokenDO accessTokenDO = oauth2TokenService.createAccessToken(user.getId(), getUserType().getValue(),
-                OAuth2ClientConstants.CLIENT_ID_SYSTEM, null);
         AuthLoginRespVO response = BeanUtils.toBean(accessTokenDO, AuthLoginRespVO.class);
         response.setPasswordChangeRequired(Boolean.TRUE.equals(user.getPasswordChangeRequired()));
         return response;

@@ -78,9 +78,9 @@ class FileServiceImplTest {
         SecurityContextHolder.clearContext();
     }
 
-    /** 验证预签名直传登记采信存储端真实大小、消费一次性凭证，并在重放时拒绝。 */
+    /** 验证预签名直传登记采信存储端真实大小、校验内容魔数、消费一次性凭证，并在重放时拒绝。 */
     @Test
-    void createFileUsesAuthoritativeObjectSizeAndConsumesTicket() {
+    void createFileUsesAuthoritativeObjectSizeAndConsumesTicket() throws Exception {
         setLoginUser(10L);
         when(fileStorageService.isPublicAccess()).thenReturn(true);
         when(fileStorageService.presignPutUrl(any(), eq("image/png"))).thenReturn("https://minio.local/put");
@@ -90,6 +90,7 @@ class FileServiceImplTest {
         FileCreateReqVO reqVO = buildCreateReqVO(presigned.getPath(), "demo.png", "image/png", 12L);
         when(fileMapper.selectByPath(presigned.getPath())).thenReturn(null);
         when(fileStorageService.statObject(presigned.getPath())).thenReturn(new FileObjectStat(4096L, "image/png"));
+        when(fileStorageService.openContent(presigned.getPath())).thenReturn(pngContentStream());
         doAnswer(inv -> {
             inv.<FileDO>getArgument(0).setId(88L);
             return 1;
@@ -159,10 +160,32 @@ class FileServiceImplTest {
         verify(fileMapper, never()).insert(any(FileDO.class));
     }
 
+    /** 验证预签名直传上传伪装为 .png 的 HTML 载荷时，登记阶段通过内容魔数拦截并补偿删除远端对象。 */
+    @Test
+    void createFilePresignRejectsSpoofedHtmlContentAndDeletesObject() throws Exception {
+        setLoginUser(10L);
+        when(fileStorageService.presignPutUrl(any(), eq("image/png"))).thenReturn("https://minio.local/put");
+
+        FilePresignedUrlRespVO presigned = fileService.presignPutUrl("evil.png", "avatar");
+        when(fileMapper.selectByPath(presigned.getPath())).thenReturn(null);
+        when(fileStorageService.statObject(presigned.getPath())).thenReturn(new FileObjectStat(42L, "image/png"));
+        byte[] htmlPayload = "<html><body><script>alert(1)</script></body></html>".getBytes(StandardCharsets.UTF_8);
+        when(fileStorageService.openContent(presigned.getPath()))
+                .thenReturn(new FileContentStream(new ByteArrayInputStream(htmlPayload), (long) htmlPayload.length));
+
+        assertThatThrownBy(() -> fileService.createFile(
+                buildCreateReqVO(presigned.getPath(), "evil.png", "image/png", 42L)))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(
+                                com.basicframework.module.infra.enums.ErrorCodeConstants.FILE_TYPE_NOT_ALLOWED.getCode()));
+        verify(fileStorageService).delete(presigned.getPath());
+        verify(fileMapper, never()).insert(any(FileDO.class));
+    }
+
     /** 验证启用 Redis 时使用 15 分钟 TTL 写入并原子消费一次性预签名凭证。 */
     @Test
     @SuppressWarnings("unchecked")
-    void presignAndCreateFileUsesRedisOneTimeTicketWhenAvailable() {
+    void presignAndCreateFileUsesRedisOneTimeTicketWhenAvailable() throws Exception {
         StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
         when(redisTemplate.opsForValue()).thenReturn(valueOps);
@@ -176,6 +199,7 @@ class FileServiceImplTest {
 
         when(valueOps.getAndDelete(ticketKey)).thenReturn("10|image/png");
         when(fileStorageService.statObject(presigned.getPath())).thenReturn(new FileObjectStat(512L, "image/png"));
+        when(fileStorageService.openContent(presigned.getPath())).thenReturn(pngContentStream());
         doAnswer(inv -> {
             inv.<FileDO>getArgument(0).setId(99L);
             return 1;
@@ -184,6 +208,11 @@ class FileServiceImplTest {
         Long id = fileService.createFile(buildCreateReqVO(presigned.getPath(), "redis.png", "image/png", 1L));
         assertThat(id).isEqualTo(99L);
         verify(valueOps).getAndDelete(ticketKey);
+    }
+
+    private static FileContentStream pngContentStream() {
+        byte[] pngHeader = new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D};
+        return new FileContentStream(new ByteArrayInputStream(pngHeader), (long) pngHeader.length);
     }
 
     /** 验证私有附件统一对象级授权（上传人本人与 infra:file:query 放行，未登录/越权拒绝）及临时地址 60~3600 秒有效期契约。 */

@@ -53,6 +53,7 @@ public class ServletUtils {
         List<CidrRule> parsed = new ArrayList<>();
         List<Integer> invalidPositions = new ArrayList<>();
         int position = 0;
+        boolean explicitNone = false;
         if (proxies != null) {
             for (String raw : proxies) {
                 if (StrUtil.isBlank(raw)) {
@@ -62,8 +63,13 @@ public class ServletUtils {
                     if (StrUtil.isBlank(segment)) {
                         continue;
                     }
+                    String trimmed = segment.trim();
                     position++;
-                    CidrRule rule = CidrRule.parse(segment.trim());
+                    if ("none".equalsIgnoreCase(trimmed)) {
+                        explicitNone = true;
+                        continue;
+                    }
+                    CidrRule rule = CidrRule.parse(trimmed);
                     if (rule != null) {
                         parsed.add(rule);
                     } else {
@@ -74,6 +80,10 @@ public class ServletUtils {
         }
         if (position == 0) {
             configuredTrustedProxies = null;
+            return;
+        }
+        if (explicitNone && position == 1) {
+            configuredTrustedProxies = List.of();
             return;
         }
         if (!invalidPositions.isEmpty()) {

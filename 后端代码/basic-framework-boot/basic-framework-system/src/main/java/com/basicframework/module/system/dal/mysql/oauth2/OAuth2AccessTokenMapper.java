@@ -32,13 +32,16 @@ public interface OAuth2AccessTokenMapper extends BaseMapperX<OAuth2AccessTokenDO
     }
 
     /**
-     * 查询列表By刷新令牌。
+     * 按刷新令牌加行锁查询关联访问令牌列表，确保在 MySQL REPEATABLE READ 下执行当前读，
+     * 避免先做无锁查询建立旧 ReadView 后漏删并发刷新刚提交的新令牌。
      *
      * @param refreshToken 刷新令牌参数
      * @return 查询结果
      */
     default List<OAuth2AccessTokenDO> selectListByRefreshToken(String refreshToken) {
-        return selectList(OAuth2AccessTokenDO::getRefreshToken, refreshToken);
+        return selectList(new LambdaQueryWrapperX<OAuth2AccessTokenDO>()
+                .eq(OAuth2AccessTokenDO::getRefreshToken, refreshToken)
+                .last("FOR UPDATE"));
     }
 
     /**
@@ -71,15 +74,18 @@ public interface OAuth2AccessTokenMapper extends BaseMapperX<OAuth2AccessTokenDO
     }
 
     /**
-     * 查询列表By用户编号And用户类型。
+     * 按用户编号与用户类型加行锁查询访问令牌列表，确保在改密/停用/删除吊销场景下执行当前读，
+     * 不会因同一事务早期查询的旧 ReadView 漏删并发登录或刷新刚提交的令牌。
      *
      * @param userId 用户编号
      * @param userType 用户类型参数
      * @return 查询结果
      */
     default List<OAuth2AccessTokenDO> selectListByUserIdAndUserType(Long userId, Integer userType) {
-        return selectList(OAuth2AccessTokenDO::getUserId, userId,
-                OAuth2AccessTokenDO::getUserType, userType);
+        return selectList(new LambdaQueryWrapperX<OAuth2AccessTokenDO>()
+                .eq(OAuth2AccessTokenDO::getUserId, userId)
+                .eq(OAuth2AccessTokenDO::getUserType, userType)
+                .last("FOR UPDATE"));
     }
 
 }

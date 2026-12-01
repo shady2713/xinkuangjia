@@ -30,6 +30,21 @@ public interface OAuth2TokenService {
     OAuth2AccessTokenDO createAccessToken(Long userId, Integer userType, String clientId, List<String> scopes);
 
     /**
+     * 创建访问令牌，并在用户排他行锁内复核预期密码哈希未发生并发变更。
+     *
+     * @param userId               用户编号
+     * @param userType             用户类型
+     * @param clientId             客户端标识
+     * @param scopes               授权范围
+     * @param expectedPasswordHash 登录校验阶段已验证的密码哈希；为空时跳过密码一致性复核（如短信登录）
+     * @return 访问令牌信息
+     */
+    default OAuth2AccessTokenDO createAccessToken(Long userId, Integer userType, String clientId,
+                                                  List<String> scopes, String expectedPasswordHash) {
+        return createAccessToken(userId, userType, clientId, scopes);
+    }
+
+    /**
      * 为 {@code client_credentials} 模式创建访问令牌，遵循 RFC 6749 第 4.4.3 节不签发刷新令牌。
      *
      * @param clientId 客户端标识

@@ -8,6 +8,7 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.crypto.digest.DigestUtil;
 import com.basicframework.framework.common.biz.system.permission.PermissionCommonApi;
 import com.basicframework.framework.common.biz.system.permission.dto.DeptDataPermissionRespDTO;
+import com.basicframework.framework.common.exception.ServiceException;
 import com.basicframework.framework.common.pojo.PageResult;
 import com.basicframework.framework.common.util.object.BeanUtils;
 import com.basicframework.framework.security.core.util.SecurityFrameworkUtils;
@@ -337,6 +338,7 @@ public class FileServiceImpl implements FileService {
             throw exception(ErrorCodeConstants.FILE_PATH_EXISTS);
         }
         FileObjectStat stat = verifyUploadedObjectStat(createReqVO.getPath());
+        verifyUploadedObjectContent(createReqVO.getPath(), createReqVO.getName());
 
         FileDO file = BeanUtils.toBean(createReqVO, FileDO.class);
         file.setSize(stat.size());
@@ -363,6 +365,31 @@ public class FileServiceImpl implements FileService {
             throw ex;
         }
         return file.getId();
+    }
+
+    /** 预签名直传对象登记前抽检的文件头部字节数，足以完成 Tika 魔数与脚本载荷识别而不全量读入内存。 */
+    private static final int PRESIGN_CONTENT_SNIFF_BYTES = 4096;
+
+    /**
+     * 抽检已通过预签名直传至对象存储的文件头部魔数字节，与后端上传路径保持同等的内容类型白名单约束；
+     * 校验失败时立即补偿删除对象并拒绝登记。
+     */
+    private void verifyUploadedObjectContent(String path, String fileName) {
+        try (FileContentStream stream = fileStorageService.openContent(path)) {
+            if (stream == null || stream.inputStream() == null) {
+                throw exception(ErrorCodeConstants.FILE_NOT_EXISTS);
+            }
+            byte[] header = stream.inputStream().readNBytes(PRESIGN_CONTENT_SNIFF_BYTES);
+            if (header.length == 0 || !FileTypeUtils.isAllowedUploadType(header, fileName)) {
+                var typeException = exception(ErrorCodeConstants.FILE_TYPE_NOT_ALLOWED);
+                deleteUnregisteredObject(path, typeException);
+                throw typeException;
+            }
+        } catch (ServiceException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("校验预签名上传对象内容失败", ex);
+        }
     }
 
     /**

@@ -175,6 +175,40 @@ class DeptServiceImplSecurityTest {
                         ex -> assertThat(ex.getCode()).isEqualTo(SYSTEM_PLATFORM_ACCESS_DENIED.getCode()));
     }
 
+    /** 验证部门列表查询与单条校验保持一致：历史空/NULL role_type 仅归属业务平台，对新管理平台不可见。 */
+    @Test
+    void getDeptListIsolatesLegacyBlankRoleTypeToBusinessPlatformOnly() {
+        DeptDO nullLegacy = new DeptDO();
+        nullLegacy.setId(10L);
+        nullLegacy.setSort(1);
+        nullLegacy.setRoleType(null);
+        DeptDO emptyLegacy = new DeptDO();
+        emptyLegacy.setId(11L);
+        emptyLegacy.setSort(2);
+        emptyLegacy.setRoleType("");
+        DeptDO businessDept = new DeptDO();
+        businessDept.setId(12L);
+        businessDept.setSort(3);
+        businessDept.setRoleType(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        DeptDO superDept = new DeptDO();
+        superDept.setId(13L);
+        superDept.setSort(4);
+        superDept.setRoleType(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+
+        com.basicframework.module.system.controller.admin.dept.vo.dept.DeptListReqVO reqVO =
+                new com.basicframework.module.system.controller.admin.dept.vo.dept.DeptListReqVO();
+        when(deptMapper.selectList(reqVO)).thenReturn(List.of(nullLegacy, emptyLegacy, businessDept, superDept));
+        when(adminUserServiceProvider.getIfAvailable()).thenReturn(adminUserService);
+
+        setLoginUser(30L);
+        when(adminUserService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.SUPER_ADMIN.getType());
+        assertThat(deptService.getDeptList(reqVO)).containsExactly(superDept);
+
+        setLoginUser(20L);
+        when(adminUserService.getLoginUserTypeOrDefault()).thenReturn(AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+        assertThat(deptService.getDeptList(reqVO)).containsExactly(nullLegacy, emptyLegacy, businessDept);
+    }
+
     private void assertLegacyDeptVisibleToBusiness(String legacyRoleType) {
         setLoginUser(20L);
         DeptDO legacyDept = new DeptDO();

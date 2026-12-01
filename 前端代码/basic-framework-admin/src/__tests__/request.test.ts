@@ -771,6 +771,103 @@ describe('business error code reactions and single-tab refresh', () => {
     }
   });
 
+  it('handles HTTP 403 JSON 1002003013 from ForcePasswordChangeFilter via Axios error interceptor', async () => {
+    setLoginTokens('active-access', 'active-refresh', false);
+    const replaceSpy = vi.spyOn(window.location, 'replace').mockImplementation(() => {});
+    try {
+      await expect(
+        request.get('/system/user/page', {
+          adapter: async (config) => Promise.reject(
+            Object.assign(new Error('Request failed with status code 403'), {
+              isAxiosError: true,
+              config,
+              response: {
+                data: { code: 1_002_003_013, data: null, msg: '请先修改密码' },
+                status: 403,
+                statusText: 'Forbidden',
+                headers: { 'content-type': 'application/json;charset=UTF-8' },
+                config,
+              },
+            }),
+          ),
+        }),
+      ).rejects.toThrow('请先修改密码');
+      expect(isPasswordChangeRequired()).toBe(true);
+      expect(replaceSpy).toHaveBeenCalledWith(expect.stringMatching(/\/profile\/change-password$/));
+    } finally {
+      replaceSpy.mockRestore();
+    }
+  });
+
+  it('dispatches bf:sm2-key-invalid on HTTP 400 JSON 1002000018 via Axios error interceptor', async () => {
+    const spy = vi.fn();
+    window.addEventListener('bf:sm2-key-invalid', spy);
+    try {
+      await expect(
+        request.post('/system/auth/login', {}, {
+          adapter: async (config) => Promise.reject(
+            Object.assign(new Error('Request failed with status code 400'), {
+              isAxiosError: true,
+              config,
+              response: {
+                data: { code: 1_002_000_018, data: null, msg: '密文无效' },
+                status: 400,
+                statusText: 'Bad Request',
+                headers: { 'content-type': 'application/json;charset=UTF-8' },
+                config,
+              },
+            }),
+          ),
+        }),
+      ).rejects.toThrow('密文无效');
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('bf:sm2-key-invalid', spy);
+    }
+  });
+
+  it('cancels stale unlockByPassword and keeps lock intact when a peer tab unlocks and re-locks without storage events', async () => {
+    const originalAdapter = rawHttp.defaults.adapter;
+    setLoginTokens('old-access', 'old-refresh', false, undefined, 'business');
+    const owner = getSessionId()!;
+    expect(lockSession(owner)).toBe(true);
+    const store = useUserStore(createPinia());
+
+    const loginSent = deferred<void>();
+    const finishLogin = deferred<void>();
+    const revoked: string[] = [];
+    rawHttp.defaults.adapter = async (config) => {
+      if (config.url === '/system/auth/login') {
+        loginSent.resolve();
+        await finishLogin.promise;
+        return reply(config, 0, { userId: 7, accessToken: 'stale-issued', refreshToken: 'stale-refresh' });
+      }
+      revoked.push(String(config.headers.Authorization));
+      return reply(config, 0, true);
+    };
+
+    try {
+      const pending = expect(
+        store.unlockByPassword({ owner, userId: '7', username: 'fixture', platform: 'business' }, 'fixture'),
+      ).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+      await loginSent.promise;
+
+      // Peer tab unlocks and immediately re-locks with a brand-new nonce, without delivering StorageEvent here.
+      localStorage.removeItem(`bf_lock:${owner}`);
+      localStorage.setItem(`bf_lock:${owner}`, `${owner}:bbbbbbbbbbbbbbbbbbbbbbbb`);
+
+      finishLogin.resolve();
+      await pending;
+
+      expect(isSessionLocked()).toBe(true);
+      expect(localStorage.getItem(`bf_lock:${owner}`)).toBe(`${owner}:bbbbbbbbbbbbbbbbbbbbbbbb`);
+      expect(getAccessToken()).toBe('old-access');
+      expect(revoked).toEqual(['Bearer stale-issued']);
+    } finally {
+      rawHttp.defaults.adapter = originalAdapter;
+    }
+  });
+
   it('refreshes only the target tab component in cachedNames without evicting other tabs', async () => {
     const { useTabsStore } = await import('@/stores/tabs');
     const tabs = useTabsStore(createPinia());

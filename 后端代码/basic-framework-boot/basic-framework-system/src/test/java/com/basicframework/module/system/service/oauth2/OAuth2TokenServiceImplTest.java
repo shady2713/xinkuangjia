@@ -418,9 +418,82 @@ class OAuth2TokenServiceImplTest {
 
         tokenService.removeAccessToken("access-1");
 
+        verify(adminUserService).lockAndGetUser(USER_ID);
+        verify(oauth2RefreshTokenMapper).selectByRefreshToken("refresh-token");
         verify(oauth2AccessTokenMapper).deleteByIds(java.util.Set.of(1L, 2L));
         verify(oauth2AccessTokenRedisDAO).deleteList(java.util.Set.of("access-1", "access-2"));
         verify(oauth2RefreshTokenMapper).deleteByRefreshToken("refresh-token");
+    }
+
+    /** 验证并发改密后在途登录携带的旧密码哈希与行锁内最新哈希不一致时拒绝签发令牌。 */
+    @Test
+    void createAccessTokenRejectsStaleExpectedPasswordHash() {
+        AdminUserDO latestUser = buildAdminUser();
+        latestUser.setPassword("$2a$10$newPasswordHashAfterChange");
+        when(adminUserService.lockAndGetUser(USER_ID)).thenReturn(latestUser);
+
+        assertThatThrownBy(() -> tokenService.createAccessToken(
+                USER_ID, UserTypeEnum.ADMIN.getValue(), OAuth2ClientConstants.CLIENT_ID_SYSTEM,
+                null, "$2a$10$oldPasswordHashBeforeChange"))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        ex -> assertThat(ex.getCode()).isEqualTo(UNAUTHORIZED.getCode()));
+        verify(oauth2RefreshTokenMapper, never()).insert(any(OAuth2RefreshTokenDO.class));
+        verify(oauth2AccessTokenMapper, never()).insert(any(OAuth2AccessTokenDO.class));
+    }
+
+    /** 验证按编号强退遵循 system_users -> refresh_token(FOR UPDATE) -> 删除 refresh_token -> 查删兄弟 access_token 的严格顺序。 */
+    @Test
+    void removeAccessTokenByIdLocksUserAndRefreshTokenBeforeDeletingSiblings() {
+        OAuth2AccessTokenDO oldToken = buildAccessToken("old-access");
+        oldToken.setId(10L);
+        OAuth2AccessTokenDO refreshedSibling = buildAccessToken("newly-refreshed-access");
+        refreshedSibling.setId(11L);
+        when(oauth2AccessTokenMapper.selectById(10L)).thenReturn(oldToken);
+        when(adminUserService.validateUserManageable(USER_ID, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .thenReturn(buildAdminUser());
+        when(oauth2AccessTokenMapper.selectListByRefreshToken("refresh-token"))
+                .thenReturn(List.of(oldToken, refreshedSibling));
+
+        tokenService.removeAccessTokenById(10L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(
+                adminUserService, oauth2RefreshTokenMapper, oauth2AccessTokenMapper);
+        inOrder.verify(adminUserService).lockAndGetUser(USER_ID);
+        inOrder.verify(oauth2RefreshTokenMapper).selectByRefreshToken("refresh-token");
+        inOrder.verify(oauth2RefreshTokenMapper).deleteByRefreshToken("refresh-token");
+        inOrder.verify(oauth2AccessTokenMapper).selectListByRefreshToken("refresh-token");
+        inOrder.verify(oauth2AccessTokenMapper).deleteByIds(java.util.Set.of(10L, 11L));
+        verify(oauth2AccessTokenRedisDAO).deleteList(java.util.Set.of("old-access", "newly-refreshed-access"));
+    }
+
+    /** 验证批量强退按 userId 升序获取用户行锁，避免多批次交叉强退死锁。 */
+    @Test
+    void removeAccessTokenByIdsLocksDistinctUsersInAscendingOrder() {
+        OAuth2AccessTokenDO user200Token = buildAccessToken("access-200");
+        user200Token.setId(2L);
+        user200Token.setUserId(200L);
+        user200Token.setRefreshToken("rt-200");
+        OAuth2AccessTokenDO user100Token = buildAccessToken("access-100");
+        user100Token.setId(1L);
+        user100Token.setUserId(100L);
+        user100Token.setRefreshToken("rt-100");
+
+        when(oauth2AccessTokenMapper.selectById(2L)).thenReturn(user200Token);
+        when(oauth2AccessTokenMapper.selectById(1L)).thenReturn(user100Token);
+        when(adminUserService.validateUserManageable(200L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .thenReturn(buildAdminUser());
+        when(adminUserService.validateUserManageable(100L, AdminPlatformTypeEnum.BUSINESS_ADMIN.getType()))
+                .thenReturn(buildAdminUser());
+        when(oauth2AccessTokenMapper.selectListByRefreshToken("rt-200")).thenReturn(List.of(user200Token));
+        when(oauth2AccessTokenMapper.selectListByRefreshToken("rt-100")).thenReturn(List.of(user100Token));
+
+        tokenService.removeAccessTokenByIds(List.of(2L, 1L), AdminPlatformTypeEnum.BUSINESS_ADMIN.getType());
+
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(adminUserService, oauth2RefreshTokenMapper);
+        inOrder.verify(adminUserService).lockAndGetUser(100L);
+        inOrder.verify(adminUserService).lockAndGetUser(200L);
+        inOrder.verify(oauth2RefreshTokenMapper).selectByRefreshToken("rt-200");
+        inOrder.verify(oauth2RefreshTokenMapper).selectByRefreshToken("rt-100");
     }
 
     /**

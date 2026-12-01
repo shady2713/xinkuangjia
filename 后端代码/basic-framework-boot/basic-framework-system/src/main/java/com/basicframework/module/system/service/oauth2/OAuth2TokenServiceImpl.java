@@ -3,6 +3,7 @@ package com.basicframework.module.system.service.oauth2;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.map.MapUtil;
 import cn.hutool.core.util.ObjectUtil;
+import cn.hutool.core.util.StrUtil;
 import com.basicframework.framework.common.enums.CommonStatusEnum;
 import com.basicframework.framework.common.enums.UserTypeEnum;
 import com.basicframework.framework.common.exception.ServiceException;
@@ -39,7 +40,9 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static com.basicframework.framework.common.exception.util.ServiceExceptionUtil.exception0;
@@ -87,8 +90,20 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public OAuth2AccessTokenDO createAccessToken(Long userId, Integer userType, String clientId, List<String> scopes) {
+        return createAccessToken(userId, userType, clientId, scopes, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public OAuth2AccessTokenDO createAccessToken(Long userId, Integer userType, String clientId,
+                                                 List<String> scopes, String expectedPasswordHash) {
         OAuth2ClientDO clientDO = resolveClient(clientId);
         AdminUserDO lockedUser = lockAndRequireEnabledAdminUser(userId, userType);
+        // 密码登录与锁屏复验在用户行锁内复核当前存储的密码哈希未被并发修改或重置，防止在途登录用旧凭据签发新会话。
+        if (lockedUser != null && StrUtil.isNotEmpty(expectedPasswordHash)
+                && !Objects.equals(expectedPasswordHash, lockedUser.getPassword())) {
+            throw exception0(GlobalErrorCodeConstants.UNAUTHORIZED.getCode(), "登录已失效，请重新登录");
+        }
         // 创建刷新令牌
         OAuth2RefreshTokenDO refreshTokenDO = createOAuth2RefreshToken(userId, userType, clientDO, scopes);
         // 创建访问令牌
@@ -240,6 +255,7 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
         if (accessTokenDO == null) {
             return null;
         }
+        lockAdminUserForRevocation(accessTokenDO);
         revokeAccessTokenRecord(accessTokenDO);
         return accessTokenDO;
     }
@@ -266,6 +282,7 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
         }
         // 同步校验目标用户的平台归属、部门数据权限范围及超级管理员保护边界，防止按令牌编号越权强退。
         adminUserService.validateUserManageable(accessTokenDO.getUserId(), operatorPlatformType);
+        lockAdminUserForRevocation(accessTokenDO);
         revokeAccessTokenRecord(accessTokenDO);
         return accessTokenDO;
     }
@@ -299,14 +316,35 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
             adminUserService.validateUserManageable(accessTokenDO.getUserId(), operatorPlatformType);
             targets.add(accessTokenDO);
         }
+        // 按 userId 升序获取排他行锁，与并发刷新/登录保持统一锁序且防止多批次交叉强退死锁。
+        Set<Long> adminUserIdsToLock = new TreeSet<>();
+        for (OAuth2AccessTokenDO target : targets) {
+            if (isAdminUserToken(target.getUserId(), target.getUserType())) {
+                adminUserIdsToLock.add(target.getUserId());
+            }
+        }
+        for (Long userId : adminUserIdsToLock) {
+            adminUserService.lockAndGetUser(userId);
+        }
         for (OAuth2AccessTokenDO target : targets) {
             revokeAccessTokenRecord(target);
         }
         return targets;
     }
 
+    private void lockAdminUserForRevocation(OAuth2AccessTokenDO accessTokenDO) {
+        if (accessTokenDO != null && isAdminUserToken(accessTokenDO.getUserId(), accessTokenDO.getUserType())) {
+            adminUserService.lockAndGetUser(accessTokenDO.getUserId());
+        }
+    }
+
+    private static boolean isAdminUserToken(Long userId, Integer userType) {
+        return UserTypeEnum.ADMIN.getValue().equals(userType) && userId != null && userId > 0;
+    }
+
     /**
-     * 清理数据库中的访问令牌、同刷新令牌下可能存在的兄弟访问令牌与刷新令牌，并在事务提交后移除全部 Redis 缓存与活动标记。
+     * 在已持有用户排他行锁的前提下，先锁定并删除刷新令牌，再读取同刷新令牌下的全部访问令牌（含并发刷新刚签发的新令牌）
+     * 并统一删除数据库记录与 Redis 缓存/活动标记。
      */
     private void revokeAccessTokenRecord(OAuth2AccessTokenDO accessTokenDO) {
         Set<Long> accessTokenIds = new java.util.LinkedHashSet<>();
@@ -314,22 +352,24 @@ public class OAuth2TokenServiceImpl implements OAuth2TokenService {
         if (accessTokenDO.getId() != null) {
             accessTokenIds.add(accessTokenDO.getId());
         }
-        if (cn.hutool.core.util.StrUtil.isNotBlank(accessTokenDO.getAccessToken())) {
+        if (StrUtil.isNotBlank(accessTokenDO.getAccessToken())) {
             tokenValues.add(accessTokenDO.getAccessToken());
         }
-        if (cn.hutool.core.util.StrUtil.isNotBlank(accessTokenDO.getRefreshToken())) {
+        if (StrUtil.isNotBlank(accessTokenDO.getRefreshToken())) {
+            // 先对刷新令牌行加 FOR UPDATE 锁再删刷新令牌，确保并发 refreshAccessToken 要么在此前提交完毕、要么被阻塞后看到已删除状态。
+            oauth2RefreshTokenMapper.selectByRefreshToken(accessTokenDO.getRefreshToken());
+            oauth2RefreshTokenMapper.deleteByRefreshToken(accessTokenDO.getRefreshToken());
             List<OAuth2AccessTokenDO> siblings = oauth2AccessTokenMapper.selectListByRefreshToken(accessTokenDO.getRefreshToken());
             if (CollUtil.isNotEmpty(siblings)) {
                 for (OAuth2AccessTokenDO sibling : siblings) {
                     if (sibling.getId() != null) {
                         accessTokenIds.add(sibling.getId());
                     }
-                    if (cn.hutool.core.util.StrUtil.isNotBlank(sibling.getAccessToken())) {
+                    if (StrUtil.isNotBlank(sibling.getAccessToken())) {
                         tokenValues.add(sibling.getAccessToken());
                     }
                 }
             }
-            oauth2RefreshTokenMapper.deleteByRefreshToken(accessTokenDO.getRefreshToken());
         }
         if (accessTokenIds.size() == 1) {
             oauth2AccessTokenMapper.deleteById(accessTokenIds.iterator().next());

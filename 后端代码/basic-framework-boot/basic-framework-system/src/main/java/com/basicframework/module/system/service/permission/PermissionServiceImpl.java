@@ -280,8 +280,9 @@ public class PermissionServiceImpl implements PermissionService {
             return false;
         }
         DeptDataPermissionRespDTO operatorPerm = getDeptDataPermission(operatorId);
+        boolean operatorHasAllScope = operatorPerm != null && Boolean.TRUE.equals(operatorPerm.getAll());
         boolean operatorIsSuperAll = AdminPlatformTypeEnum.SUPER_ADMIN.getType().equals(operatorPlatform)
-                && operatorPerm != null && Boolean.TRUE.equals(operatorPerm.getAll());
+                && operatorHasAllScope;
         if (cn.hutool.core.util.StrUtil.isBlank(trimmedCreator)) {
             return operatorIsSuperAll;
         }
@@ -296,7 +297,7 @@ public class PermissionServiceImpl implements PermissionService {
         }
         AdminUserDO creatorUser = DataPermissionUtils.executeIgnore(() -> userService.getUser(creatorId));
         if (creatorUser == null) {
-            return canManageInactiveCreatorResource(creatorId, operatorPlatform, operatorIsSuperAll);
+            return canManageInactiveCreatorResource(creatorId, operatorPlatform, operatorHasAllScope, operatorIsSuperAll);
         }
         if (!AdminPlatformTypeEnum.isSame(creatorUser.getUserType(), operatorPlatform)) {
             return false;
@@ -326,19 +327,20 @@ public class PermissionServiceImpl implements PermissionService {
      * 判定活跃用户查询不到的创建者资源：区分物理缺失与软删除保留墓碑。
      *
      * <ul>
-     *     <li>物理行不存在：沿用原有无归属兜底，仅新管理平台全部数据范围操作者可管理；</li>
-     *     <li>软删除墓碑：删除时其角色授权已被移除，不能再按原角色/部门比对，因此保持原有受限授权
-     *     （新管理平台全部数据范围操作者），并额外要求墓碑所属平台与操作者一致，防止跨平台穿透；</li>
+     *     <li>物理行不存在：沿用无归属兜底，仅新管理平台全部数据范围操作者可管理；</li>
+     *     <li>软删除墓碑：删除时其角色授权已被移除，不能再按原角色/部门比对，因此允许**同平台**具备全部数据范围（ALL）的管理员接管，
+     *     既防止跨平台穿透，也避免业务平台软删用户后其历史文件沦为全系统无人可管的孤儿记录；</li>
      *     <li>行存在且未删除却无法按活跃用户读取（并发等异常状态）：fail-closed 拒绝。</li>
      * </ul>
      *
-     * @param creatorId          已解析的创建者编号
-     * @param operatorPlatform   操作者所属平台
-     * @param operatorIsSuperAll 操作者是否为新管理平台且具备全部数据范围
+     * @param creatorId           已解析的创建者编号
+     * @param operatorPlatform    操作者所属平台
+     * @param operatorHasAllScope 操作者是否具备全部数据范围（ALL）
+     * @param operatorIsSuperAll  操作者是否为新管理平台且具备全部数据范围
      * @return 允许管理时返回 true
      */
     private boolean canManageInactiveCreatorResource(long creatorId, String operatorPlatform,
-                                                     boolean operatorIsSuperAll) {
+                                                     boolean operatorHasAllScope, boolean operatorIsSuperAll) {
         AdminUserDO retained = userService.getOwnerProjectionIncludingDeleted(creatorId);
         if (retained == null) {
             return operatorIsSuperAll;
@@ -346,7 +348,7 @@ public class PermissionServiceImpl implements PermissionService {
         if (!Boolean.TRUE.equals(retained.getDeleted())) {
             return false;
         }
-        return operatorIsSuperAll && AdminPlatformTypeEnum.isSame(retained.getUserType(), operatorPlatform);
+        return operatorHasAllScope && AdminPlatformTypeEnum.isSame(retained.getUserType(), operatorPlatform);
     }
 
     // ========== 角色-菜单的相关方法  ==========
@@ -359,6 +361,9 @@ public class PermissionServiceImpl implements PermissionService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_ROLE_TYPE, subType = SYSTEM_ROLE_ASSIGN_MENU_SUB_TYPE, bizId = "#roleId",
+            action = SYSTEM_ROLE_ASSIGN_MENU_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_ROLE_ASSIGN_MENU_FAIL, batchIds = "#menuIds")
     @Caching(evict = {
             @CacheEvict(value = RedisKeyConstants.MENU_ROLE_ID_LIST,
             allEntries = true),
@@ -460,6 +465,9 @@ public class PermissionServiceImpl implements PermissionService {
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
+    @OperateLog(type = SYSTEM_USER_TYPE, subType = SYSTEM_USER_ASSIGN_ROLE_SUB_TYPE, bizId = "#userId",
+            action = SYSTEM_USER_ASSIGN_ROLE_SUCCESS, recordFailure = true,
+            failAction = SYSTEM_USER_ASSIGN_ROLE_FAIL, batchIds = "#roleIds")
     @CacheEvict(value = RedisKeyConstants.USER_ROLE_ID_LIST, key = "#userId")
     public void assignUserRole(Long userId, Set<Long> roleIds) {
         validateUserRolePlatform(userId, roleIds);

@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAppStore } from '@/stores/app';
 import {
   clearTokens,
+  getLockToken,
   getSessionId,
   isSessionLocked,
+  lockSession,
   setLoginTokens,
   setTokens,
   unlockSession,
@@ -13,6 +15,7 @@ import {
 
 const SESSION_KEY = 'bf_session';
 const lockKey = (id: string) => `bf_lock:${id}`;
+const lockTokenPattern = (id: string) => new RegExp(`^${id}:[0-9a-f]{24}$`);
 
 /** Writes storage the way another tab would and delivers the resulting StorageEvent here. */
 function peerWrite(key: string, value: string | null): void {
@@ -50,7 +53,7 @@ describe('session-scoped screen lock', () => {
     localStorage.clear();
   });
 
-  it('locks only under the current session key, holding nothing but the session ID', () => {
+  it('locks only under the current session key with a per-lock nonce token', () => {
     const id = signIn();
     const app = useAppStore();
     expect(app.isLockScreen).toBe(false);
@@ -59,7 +62,7 @@ describe('session-scoped screen lock', () => {
     expect(app.isLockScreen).toBe(true);
     expect(isSessionLocked()).toBe(true);
     expect(lockKeys()).toEqual([lockKey(id)]);
-    expect(localStorage.getItem(lockKey(id))).toBe(id);
+    expect(localStorage.getItem(lockKey(id))).toMatch(lockTokenPattern(id));
     // Auth record shape is unchanged by locking.
     expect(Object.keys(JSON.parse(localStorage.getItem(SESSION_KEY) as string)).sort()).toEqual(
       ['accessToken', 'loginPlatform', 'passwordChangeRequired', 'refreshToken', 'sessionId'],
@@ -70,11 +73,13 @@ describe('session-scoped screen lock', () => {
     const id = signIn();
     const app = useAppStore();
     app.lockScreen();
+    const lockToken = localStorage.getItem(lockKey(id));
+    expect(lockToken).toMatch(lockTokenPattern(id));
 
     expect(setTokens('a2', 'r1', undefined, id)).toBe(true);
     expect(getSessionId()).toBe(id);
     expect(app.isLockScreen).toBe(true);
-    expect(localStorage.getItem(lockKey(id))).toBe(id);
+    expect(localStorage.getItem(lockKey(id))).toBe(lockToken);
 
     // A peer tab's refresh of the same session (storage event) keeps it locked too.
     const rec = JSON.parse(localStorage.getItem(SESSION_KEY) as string);
@@ -99,6 +104,21 @@ describe('session-scoped screen lock', () => {
     expect(lockKeys()).toEqual([]);
   });
 
+  it('rejects unlock with a stale lock token after another tab unlocks and re-locks without storage events', () => {
+    const id = signIn();
+    expect(lockSession(id)).toBe(true);
+    const firstLockToken = getLockToken(id);
+    expect(firstLockToken).toMatch(lockTokenPattern(id));
+
+    // Simulate another tab unlocking and immediately re-locking before this tab sees any storage event.
+    localStorage.removeItem(lockKey(id));
+    localStorage.setItem(lockKey(id), `${id}:aaaaaaaaaaaaaaaaaaaaaaaa`);
+
+    expect(unlockSession(id, firstLockToken!)).toBe(false);
+    expect(isSessionLocked()).toBe(true);
+    expect(localStorage.getItem(lockKey(id))).toBe(`${id}:aaaaaaaaaaaaaaaaaaaaaaaa`);
+  });
+
   it('ignores stale, foreign and malformed markers', () => {
     const id = signIn();
     const app = useAppStore();
@@ -114,6 +134,8 @@ describe('session-scoped screen lock', () => {
     const oldId = signIn();
     const app = useAppStore();
     app.lockScreen();
+    const oldLockToken = localStorage.getItem(lockKey(oldId));
+    expect(oldLockToken).toMatch(lockTokenPattern(oldId));
     const foreign = 'e'.repeat(32);
     localStorage.setItem(lockKey(foreign), foreign);
 
@@ -126,14 +148,14 @@ describe('session-scoped screen lock', () => {
     expect(app.isLockScreen).toBe(false);
     // The replaced tab cannot unlock or lock on behalf of the stale session.
     expect(unlockSession(oldId)).toBe(false);
-    expect(localStorage.getItem(lockKey(oldId))).toBe(oldId);
+    expect(localStorage.getItem(lockKey(oldId))).toBe(oldLockToken);
 
     // The new session locking is seen here, then this tab's own replacement drops only newId's key.
     peerWrite(lockKey(newId), newId);
     expect(app.isLockScreen).toBe(true);
     expect(setLoginTokens('c1', 'rc', false, newId, 'business')).toBe(true);
     expect(localStorage.getItem(lockKey(newId))).toBeNull();
-    expect(localStorage.getItem(lockKey(oldId))).toBe(oldId);
+    expect(localStorage.getItem(lockKey(oldId))).toBe(oldLockToken);
     expect(localStorage.getItem(lockKey(foreign))).toBe(foreign);
     expect(app.isLockScreen).toBe(false);
   });
@@ -174,10 +196,11 @@ describe('session-scoped screen lock', () => {
     const id = signIn();
     const app = useAppStore();
     app.lockScreen();
+    const lockToken = localStorage.getItem(lockKey(id));
     expect(clearTokens('f'.repeat(32))).toBe(false);
     expect(setLoginTokens('x', 'y', false, 'f'.repeat(32))).toBe(false);
     expect(app.isLockScreen).toBe(true);
-    expect(localStorage.getItem(lockKey(id))).toBe(id);
+    expect(localStorage.getItem(lockKey(id))).toBe(lockToken);
   });
 
   it('locking a deployed ID-less auth snapshot first persists its tab-local ID unchanged otherwise', () => {
